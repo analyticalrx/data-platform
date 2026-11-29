@@ -60,6 +60,29 @@ To run the scheduler, register at least one `ReportUploadWorkflow` and set
 credentials through the standard SDK settings. The service needs read and
 update access to the receipt table and read access to the uploaded S3 objects.
 
+### Refills Due example worker
+
+[Issue #75](https://github.com/analyticalrx/data-platform/issues/75) uses
+`RefillsDueWorkflow` for receipts with report type `REFILLS_DUE`. PrimeRx's
+Refills Due `.xls` export contains quoted tab-separated text. The worker
+validates the whole file, then writes the mapped fields in the scheduler's
+transaction. Tenant and pharmacy come from the upload receipt.
+
+| Report header | Staging column | Conversion |
+| --- | --- | --- |
+| `NDC` | `ndc` | Keep all 11 digits as text. |
+| `RefDuedate` | `refill_due_at` | Parse the timestamp and its UTC offset. |
+| `Quant` | `quantity` | Parse a positive decimal with up to three fractional digits. |
+| `DAYS` | `days_supply` | Parse a nonnegative whole number. |
+
+The worker also stores the upload ID and source row number. Patient,
+prescriber, and prescription identifiers are excluded from the projection.
+The staging table keeps the report's due date independent of the canonical
+event timestamp. Review the field map through
+[#63](https://github.com/analyticalrx/data-platform/issues/63) before applying
+the [staging migration](database/manual-migrations/2026-11-30-stg-primerx-refills-due.sql).
+The migration requires `control_plane.upload_receipt` with a `BIGINT` primary key.
+
 ## Local setup
 
 Prerequisites: Java 21, AWS CLI access to the AnalyticalRx development account,
