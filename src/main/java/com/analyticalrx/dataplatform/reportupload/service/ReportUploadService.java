@@ -3,6 +3,9 @@ package com.analyticalrx.dataplatform.reportupload.service;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
 import java.util.UUID;
 
 import org.slf4j.Logger;
@@ -30,6 +33,11 @@ public class ReportUploadService {
 
     // Approved maximum upload size: 100 MB.
     private static final long MAX_FILE_SIZE = 100L * 1024 * 1024;
+
+    // UTC timestamp format for S3 object keys.
+    private static final DateTimeFormatter OBJECT_KEY_TIMESTAMP =
+            DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmssSSS'Z'")
+                    .withZone(ZoneOffset.UTC);
 
     private final PharmacyRepository pharmacyRepository;
     private final FileValidator fileValidator;
@@ -159,8 +167,18 @@ public class ReportUploadService {
         // Step 1: Validate the request.
         validateUpload(user, pharmacyKey, reportType, file);
 
-        // Step 2: Generate a unique private S3 object key.
-        String objectKey = "incoming/" + UUID.randomUUID();
+        // Step 2: Generate a unique S3 object key containing
+        // the report type, UTC timestamp and UUID.
+        String timestamp =
+                OBJECT_KEY_TIMESTAMP.format(Instant.now());
+
+        String safeReportType =
+                reportType.replaceAll("[^a-zA-Z0-9_-]", "_");
+
+        String objectKey = "incoming/"
+                + safeReportType + "/"
+                + timestamp + "_"
+                + UUID.randomUUID();
 
         // Step 3: Upload the file to S3.
         try (InputStream content = file.getInputStream()) {

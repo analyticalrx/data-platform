@@ -1,58 +1,69 @@
+
+
 package com.analyticalrx.dataplatform.reportupload.validation;
 
-import java.io.IOException;
-import java.io.InputStream;
+import java.util.Arrays;
 import java.util.Locale;
+import java.util.Set;
+import java.util.stream.Collectors;
 
-import org.apache.poi.poifs.filesystem.FileMagic;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 import org.springframework.web.multipart.MultipartFile;
 
 @Component
 public class FileValidator {
 
+    private final Set<String> allowedExtensions;
+
+    public FileValidator(
+            @Value("${app.report-uploads.allowed-extensions:xlsx,xls,csv,pdf}")
+            String configuredExtensions) {
+
+        this.allowedExtensions = Arrays.stream(
+                        configuredExtensions.split(","))
+                .map(String::trim)
+                .map(value -> value.toLowerCase(Locale.ROOT))
+                .filter(value -> !value.isBlank())
+                .collect(Collectors.toUnmodifiableSet());
+    }
+
     public void validate(MultipartFile file, long maxSize) {
 
+        // Validate that a file was provided.
         if (file == null || file.isEmpty()) {
-            throw new IllegalArgumentException("File is required");
+            throw new IllegalArgumentException(
+                    "File is required");
         }
 
+        // Validate maximum file size.
         if (file.getSize() > maxSize) {
             throw new IllegalArgumentException(
                     "File exceeds the maximum allowed size");
         }
 
+        // Validate filename.
         String filename = file.getOriginalFilename();
 
-        if (filename == null) {
-            throw new IllegalArgumentException("Filename is required");
+        if (filename == null || filename.isBlank()) {
+            throw new IllegalArgumentException(
+                    "Filename is required");
         }
 
         filename = filename.toLowerCase(Locale.ROOT);
 
-        boolean xlsx = filename.endsWith(".xlsx");
-        boolean xls = filename.endsWith(".xls");
+        // Extract the file extension.
+        int dotIndex = filename.lastIndexOf('.');
 
-        if (!xlsx && !xls) {
+        String extension = dotIndex >= 0
+                ? filename.substring(dotIndex + 1)
+                : "";
+
+        // Validate against configurable supported formats.
+        if (!allowedExtensions.contains(extension)) {
             throw new IllegalArgumentException(
-                    "Only .xlsx and .xls files are allowed");
-        }
-
-        try (InputStream input =
-                     FileMagic.prepareToCheckMagic(file.getInputStream())) {
-
-            FileMagic magic = FileMagic.valueOf(input);
-
-            if ((xlsx && magic != FileMagic.OOXML)
-                    || (xls && magic != FileMagic.OLE2)) {
-
-                throw new IllegalArgumentException(
-                        "File content does not match the Excel format");
-            }
-
-        } catch (IOException ex) {
-            throw new IllegalArgumentException(
-                    "Unable to validate uploaded file");
+                    "Unsupported file format. Allowed extensions: "
+                    + String.join(", ", allowedExtensions));
         }
     }
 }
