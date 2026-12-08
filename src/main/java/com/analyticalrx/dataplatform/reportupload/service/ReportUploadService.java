@@ -6,7 +6,9 @@ import java.io.InputStream;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
+import java.util.List;
 import java.util.UUID;
+import java.util.stream.Collectors;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -16,7 +18,9 @@ import org.springframework.web.multipart.MultipartFile;
 import org.springframework.web.server.ResponseStatusException;
 
 import com.analyticalrx.dataplatform.auth.model.PlatformUserDetails;
+import com.analyticalrx.dataplatform.pharmacy.model.PharmacyResponse;
 import com.analyticalrx.dataplatform.pharmacy.repository.PharmacyRepository;
+import com.analyticalrx.dataplatform.reportupload.dto.ReportUploadHistoryItem;
 import com.analyticalrx.dataplatform.reportupload.dto.ReportUploadResponse;
 import com.analyticalrx.dataplatform.reportupload.dto.ReportUploadStatusResponse;
 import com.analyticalrx.dataplatform.reportupload.model.UploadReceipt;
@@ -112,6 +116,27 @@ public class ReportUploadService {
         }
     }
 
+    public List<ReportUploadHistoryItem> listRecentUploads(PlatformUserDetails user) {
+        if (user == null) {
+            throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Authentication required");
+        }
+
+        var pharmacies = pharmacyRepository.findAccessible(user).stream()
+                .collect(Collectors.toMap(PharmacyResponse::pharmacyKey, PharmacyResponse::displayName));
+
+        return uploadReceiptRepository.findRecent(user.tenantId(), pharmacies.keySet()).stream()
+                .map(receipt -> new ReportUploadHistoryItem(
+                        Long.toString(receipt.uploadId()),
+                        receipt.reportType(),
+                        receipt.pharmacyKey(),
+                        pharmacies.get(receipt.pharmacyKey()),
+                        receipt.createdAt(),
+                        receipt.status(),
+                        committedRows(receipt),
+                        safeError(receipt)))
+                .toList();
+    }
+
     // Retrieve the status of an authorized upload.
     public ReportUploadStatusResponse getUploadStatus(
             PlatformUserDetails user,
@@ -138,23 +163,19 @@ public class ReportUploadService {
                     "Upload not found");
         }
 
-        // Return committed rows only after processing completes.
-        Long committedRows =
-                receipt.status() == UploadStatus.PROCESSED
-                        ? receipt.committedRowCount()
-                        : null;
-
-        // Return a safe error only for failed uploads.
-        String error =
-                receipt.status() == UploadStatus.FAILED
-                        ? receipt.safeError()
-                        : null;
-
         return new ReportUploadStatusResponse(
                 receipt.uploadId(),
                 receipt.status(),
-                committedRows,
-                error);
+                committedRows(receipt),
+                safeError(receipt));
+    }
+
+    private static Long committedRows(UploadReceipt receipt) {
+        return receipt.status() == UploadStatus.PROCESSED ? receipt.committedRowCount() : null;
+    }
+
+    private static String safeError(UploadReceipt receipt) {
+        return receipt.status() == UploadStatus.FAILED ? receipt.safeError() : null;
     }
 
     // Accept and store an authorized report upload.

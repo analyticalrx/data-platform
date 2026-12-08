@@ -1,6 +1,7 @@
 
 package com.analyticalrx.dataplatform.reportupload.controller;
 
+import java.util.List;
 
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
@@ -15,6 +16,7 @@ import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.multipart.MultipartFile;
 
 import com.analyticalrx.dataplatform.auth.model.PlatformUserDetails;
+import com.analyticalrx.dataplatform.reportupload.dto.ReportUploadHistoryItem;
 import com.analyticalrx.dataplatform.reportupload.dto.ReportUploadResponse;
 import com.analyticalrx.dataplatform.reportupload.dto.ReportUploadStatusResponse;
 import com.analyticalrx.dataplatform.reportupload.service.ReportUploadService;
@@ -45,6 +47,12 @@ public class ReportUploadController {
         return ResponseEntity
                 .accepted()
                 .body(response);
+    }
+
+    @GetMapping
+    public List<ReportUploadHistoryItem> listRecentUploads(
+            @AuthenticationPrincipal PlatformUserDetails user) {
+        return reportUploadService.listRecentUploads(user);
     }
 
     // GET /api/v1/report-uploads/{uploadId}

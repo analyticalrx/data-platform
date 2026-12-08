@@ -4,19 +4,25 @@ import java.util.List;
 
 import org.springframework.stereotype.Service;
 
+import com.analyticalrx.dataplatform.reportupload.ReportUploadWorkflow;
+
 @Service
 public class EnabledReportService {
 
-    private static final List<String> ENABLED_REPORTS = List.of(
-            "DAILY_LOG",
-            "REFILLS_DUE"
-    );
+    private final List<String> enabledReports;
+
+    public EnabledReportService(List<ReportUploadWorkflow> workflows) {
+        this.enabledReports = workflows.stream()
+                .map(ReportUploadWorkflow::reportType)
+                .sorted()
+                .toList();
+    }
 
     public List<String> getEnabledReports() {
-        return ENABLED_REPORTS;
+        return enabledReports;
     }
 
     public boolean isEnabled(String reportType) {
-        return ENABLED_REPORTS.contains(reportType);
+        return enabledReports.contains(reportType);
     }
 }
