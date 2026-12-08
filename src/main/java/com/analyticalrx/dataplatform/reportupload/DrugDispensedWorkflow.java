@@ -3,18 +3,25 @@ package com.analyticalrx.dataplatform.reportupload;
 
 import com.analyticalrx.dataplatform.auth.repository.TenantRegistryRepository;
 
+import org.apache.commons.csv.CSVException;
+import org.apache.commons.csv.CSVFormat;
+import org.apache.commons.csv.CSVParser;
+import org.apache.commons.csv.CSVRecord;
+import org.apache.commons.csv.DuplicateHeaderMode;
+import org.apache.commons.io.input.BOMInputStream;
+import org.apache.commons.io.input.CloseShieldInputStream;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
-import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.io.UncheckedIOException;
+import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -48,6 +55,15 @@ public class DrugDispensedWorkflow implements ReportUploadWorkflow {
     private static final Set<String> EXPECTED_HEADER_SET =
             Set.copyOf(EXPECTED_HEADERS);
 
+    private static final CSVFormat DRUG_DISPENSED_TSV = CSVFormat.TDF.builder()
+            .setHeader()
+            .setSkipHeaderRecord(true)
+            .setDuplicateHeaderMode(DuplicateHeaderMode.DISALLOW)
+            .setAllowMissingColumnNames(false)
+            .setIgnoreEmptyLines(false)
+            .setIgnoreSurroundingSpaces(false)
+            .get();
+
     private final JdbcTemplate jdbc;
     private final TenantRegistryRepository tenants;
 
@@ -69,51 +85,39 @@ public class DrugDispensedWorkflow implements ReportUploadWorkflow {
             UploadReceipt receipt,
             InputStream report) throws IOException {
 
-        BufferedReader reader = new BufferedReader(
-                new InputStreamReader(report, StandardCharsets.UTF_8));
-
-        // Step 1: Read incoming report headers.
-        String headerLine = reader.readLine();
-
-        if (headerLine == null) {
-            return invalidLayout();
-        }
-
-        String[] headers = headerLine
-                .replaceFirst("^\uFEFF", "")
-                .split("\t", -1);
-
-        // Step 2: Validate missing, unexpected and duplicate headers.
-        Set<String> incomingHeaderSet =
-                new HashSet<>(Arrays.asList(headers));
-
-        if (headers.length != EXPECTED_HEADERS.size()
-                || incomingHeaderSet.size() != headers.length
-                || !incomingHeaderSet.equals(EXPECTED_HEADER_SET)) {
-
-            return invalidLayout();
-        }
-
-        // Step 3: Map each report header to its position.
+        List<String[]> rows = new ArrayList<>();
         Map<String, Integer> reportPositions = new HashMap<>();
 
-        for (int i = 0; i < headers.length; i++) {
-            reportPositions.put(headers[i], i);
-        }
+        InputStream input = BOMInputStream.builder()
+                .setInputStream(CloseShieldInputStream.wrap(report))
+                .get();
 
-        // Step 4: Read and validate all rows before inserting.
-        List<String[]> rows = new ArrayList<>();
-
-        String line;
-
-        while ((line = reader.readLine()) != null) {
-            String[] values = line.split("\t", -1);
-
-            if (values.length != EXPECTED_HEADERS.size()) {
+        try (CSVParser parser = DRUG_DISPENSED_TSV.parse(
+                new InputStreamReader(input, StandardCharsets.UTF_8.newDecoder()))) {
+            List<String> headers = parser.getHeaderNames();
+            if (headers.size() != EXPECTED_HEADER_SET.size()
+                    || !EXPECTED_HEADER_SET.equals(new HashSet<>(headers))) {
                 return invalidLayout();
             }
 
-            rows.add(values);
+            for (int i = 0; i < headers.size(); i++) {
+                reportPositions.put(headers.get(i), i);
+            }
+
+            for (CSVRecord record : parser) {
+                if (!record.isConsistent()) {
+                    return invalidLayout();
+                }
+                rows.add(record.values());
+            }
+        } catch (CSVException | CharacterCodingException | IllegalArgumentException invalid) {
+            return invalidLayout();
+        } catch (UncheckedIOException failure) {
+            IOException cause = failure.getCause();
+            if (cause instanceof CSVException || cause instanceof CharacterCodingException) {
+                return invalidLayout();
+            }
+            throw cause;
         }
 
         // Step 5: Resolve the tenant database schema.
