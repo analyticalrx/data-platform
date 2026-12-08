@@ -19,11 +19,18 @@ public class TenantSchemaResolver {
 
     public String findActiveSchemaName(PlatformUserDetails userDetails){
 
-        if (userDetails == null || userDetails.tenantId() <= 0){
+        if (userDetails == null) {
+            throw new AccessDeniedException("Tenant is not valid");
+        }
+        return findActiveSchemaName(userDetails.tenantId());
+    }
+
+    public String findActiveSchemaName(long tenantId) {
+        if (tenantId <= 0) {
             throw new AccessDeniedException("Tenant is not valid");
         }
 
-        Optional<String> tenantNameOpt = tenantRegistryRepository.findActiveSchemaName(userDetails.tenantId());
+        Optional<String> tenantNameOpt = tenantRegistryRepository.findActiveSchemaName(tenantId);
         if (tenantNameOpt.isEmpty()){
             throw new AccessDeniedException("Tenant is not valid");
         }
