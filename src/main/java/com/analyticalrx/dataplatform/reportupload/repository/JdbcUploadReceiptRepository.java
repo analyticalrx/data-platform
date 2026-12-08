@@ -1,9 +1,14 @@
 package com.analyticalrx.dataplatform.reportupload.repository;
 
+import java.time.OffsetDateTime;
+import java.util.Collection;
+import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowMapper;
+import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.stereotype.Repository;
 
 import com.analyticalrx.dataplatform.reportupload.model.UploadReceipt;
@@ -14,10 +19,11 @@ public class JdbcUploadReceiptRepository
         implements UploadReceiptRepository {
 
     private final JdbcTemplate jdbcTemplate;
+    private final NamedParameterJdbcTemplate namedJdbcTemplate;
 
-    public JdbcUploadReceiptRepository(
-            JdbcTemplate jdbcTemplate) {
-        this.jdbcTemplate = jdbcTemplate;
+    public JdbcUploadReceiptRepository(NamedParameterJdbcTemplate namedJdbcTemplate) {
+        this.namedJdbcTemplate = namedJdbcTemplate;
+        this.jdbcTemplate = namedJdbcTemplate.getJdbcTemplate();
     }
 
     private static final RowMapper<UploadReceipt> RECEIPT_MAPPER =
@@ -28,38 +34,40 @@ public class JdbcUploadReceiptRepository
                     rs.getString("report_type"),
                     UploadStatus.valueOf(rs.getString("status")),
                     rs.getObject("committed_row_count", Long.class),
-                    rs.getString("safe_error")
+                    rs.getString("safe_error"),
+                    rs.getObject("created_at", OffsetDateTime.class).toInstant()
             );
-@Override
-public UploadReceipt reserve(
-        long tenantId,
-        String pharmacyKey,
-        String reportType,
-        String objectKey) {
+    @Override
+    public UploadReceipt reserve(
+            long tenantId,
+            String pharmacyKey,
+            String reportType,
+            String objectKey) {
 
-    String sql = """
-            INSERT INTO control_plane.upload_receipt (
-                tenant_id,
-                pharmacy_key,
-                report_type,
-                object_key,
-                status
-            )
-            VALUES (?, ?, ?, ?, 'SAVED')
-            RETURNING upload_id, tenant_id, pharmacy_key,
-                      report_type, status,
-                      committed_row_count, safe_error
-            """;
+        String sql = """
+                INSERT INTO control_plane.upload_receipt (
+                    tenant_id,
+                    pharmacy_key,
+                    report_type,
+                    object_key,
+                    status
+                )
+                VALUES (?, ?, ?, ?, 'SAVED')
+                RETURNING upload_id, tenant_id, pharmacy_key,
+                          report_type, status,
+                          committed_row_count, safe_error, created_at
+                """;
 
-    return jdbcTemplate.queryForObject(
-            sql,
-            RECEIPT_MAPPER,
-            tenantId,
-            pharmacyKey,
-            reportType,
-            objectKey
-    );
-}
+        return jdbcTemplate.queryForObject(
+                sql,
+                RECEIPT_MAPPER,
+                tenantId,
+                pharmacyKey,
+                reportType,
+                objectKey
+        );
+    }
+
     @Override
     public Optional<UploadReceipt> findByUploadId(
             long uploadId,
@@ -68,7 +76,7 @@ public UploadReceipt reserve(
         String sql = """
                 SELECT upload_id, tenant_id, pharmacy_key,
                        report_type, status,
-                       committed_row_count, safe_error
+                       committed_row_count, safe_error, created_at
                 FROM control_plane.upload_receipt
                 WHERE upload_id = ?
                   AND tenant_id = ?
@@ -80,6 +88,25 @@ public UploadReceipt reserve(
                 uploadId,
                 tenantId
         ).stream().findFirst();
+    }
+
+    @Override
+    public List<UploadReceipt> findRecent(long tenantId, Collection<String> pharmacyKeys) {
+        if (pharmacyKeys.isEmpty()) {
+            return List.of();
+        }
+
+        String sql = """
+                SELECT upload_id, tenant_id, pharmacy_key, report_type, status,
+                       committed_row_count, safe_error, created_at
+                FROM control_plane.upload_receipt
+                WHERE tenant_id = :tenantId
+                  AND pharmacy_key IN (:pharmacyKeys)
+                ORDER BY created_at DESC, upload_id DESC
+                LIMIT 100
+                """;
+        return namedJdbcTemplate.query(sql, Map.of(
+                "tenantId", tenantId, "pharmacyKeys", pharmacyKeys), RECEIPT_MAPPER);
     }
 
     @Override
