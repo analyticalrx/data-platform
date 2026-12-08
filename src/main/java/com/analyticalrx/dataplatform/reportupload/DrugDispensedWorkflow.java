@@ -16,12 +16,37 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 @Component
 public class DrugDispensedWorkflow implements ReportUploadWorkflow {
+
+    private static final List<String> EXPECTED_HEADERS = List.of(
+            "BILLINS", "pattype", "RXNO", "NDC", "DATEF",
+            "QUANT", "DAYS", "AMOUNT", "PFEE", "OTHFEE",
+            "OTHAMT", "DISCOUNT", "STAX", "COPAY", "TOTAMT",
+            "COMPOUND", "PHARMACIST", "Technician",
+            "COPAYPAID", "DRGNAME", "DRGMADE", "DRGTYPE",
+            "STRONG", "FORM", "UNITS", "DBrand", "QNTPACK",
+            "UPRICE", "TREFILLS", "NREFILL", "LNAME",
+            "FNAME", "ADDRSTR", "ADDRCT", "ADDRST",
+            "ADDRZP", "PresAddr", "PHONE", "FACILITYCD",
+            "PRESLNM", "PRESFNM", "QTY_ORD", "TotalCost",
+            "GTotRxAmt", "RxPay_Amt", "TotInsAmt",
+            "PatPaidAmt", "PriIns", "SecIns", "TerIns",
+            "PriInsPaid", "SecInsPaid", "TerInsPaid",
+            "BucketName", "Total", "RXCount", "PresPhone",
+            "TotRxAmount", "DrugLotNo", "LotExpiryDate",
+            "CompoundDrgName", "IOUReport", "PAYER_TYPE"
+    );
+
+    private static final Set<String> EXPECTED_HEADER_SET =
+            Set.copyOf(EXPECTED_HEADERS);
 
     private final JdbcTemplate jdbc;
     private final TenantRegistryRepository tenants;
@@ -44,60 +69,95 @@ public class DrugDispensedWorkflow implements ReportUploadWorkflow {
             UploadReceipt receipt,
             InputStream report) throws IOException {
 
-        List<String[]> rows = new ArrayList<>();
-        String[] headers;
-
-        // Read all 63 original report headers and rows.
         BufferedReader reader = new BufferedReader(
                 new InputStreamReader(report, StandardCharsets.UTF_8));
 
+        // Step 1: Read incoming report headers.
         String headerLine = reader.readLine();
 
         if (headerLine == null) {
-            return new ReportUploadResult.Rejected(
-                    ReportUploadResult.ErrorCode.INVALID_LAYOUT);
+            return invalidLayout();
         }
 
-        headers = headerLine.replaceFirst("^\uFEFF", "")
+        String[] headers = headerLine
+                .replaceFirst("^\uFEFF", "")
                 .split("\t", -1);
 
-        if (headers.length != 63
-                || new HashSet<>(Arrays.asList(headers)).size() != 63
-                || Arrays.stream(headers).anyMatch(
-                        h -> !h.matches("[A-Za-z][A-Za-z0-9_]*"))) {
+        // Step 2: Validate missing, unexpected and duplicate headers.
+        Set<String> incomingHeaderSet =
+                new HashSet<>(Arrays.asList(headers));
 
-            return new ReportUploadResult.Rejected(
-                    ReportUploadResult.ErrorCode.INVALID_LAYOUT);
+        if (headers.length != EXPECTED_HEADERS.size()
+                || incomingHeaderSet.size() != headers.length
+                || !incomingHeaderSet.equals(EXPECTED_HEADER_SET)) {
+
+            return invalidLayout();
         }
+
+        // Step 3: Map each report header to its position.
+        Map<String, Integer> reportPositions = new HashMap<>();
+
+        for (int i = 0; i < headers.length; i++) {
+            reportPositions.put(headers[i], i);
+        }
+
+        // Step 4: Read and validate all rows before inserting.
+        List<String[]> rows = new ArrayList<>();
 
         String line;
 
         while ((line = reader.readLine()) != null) {
             String[] values = line.split("\t", -1);
 
-            if (values.length != 63) {
-                return new ReportUploadResult.Rejected(
-                        ReportUploadResult.ErrorCode.INVALID_LAYOUT);
+            if (values.length != EXPECTED_HEADERS.size()) {
+                return invalidLayout();
             }
 
             rows.add(values);
         }
 
-        // Find the correct tenant schema.
-        String schema = tenants.findActiveSchemaName(receipt.tenantId())
+        // Step 5: Resolve the tenant database schema.
+        String schema = tenants
+                .findActiveSchemaName(receipt.tenantId())
                 .orElseThrow();
 
         if (!schema.matches("tenant_[a-z0-9_]+")) {
             throw new IllegalStateException("Invalid tenant schema");
         }
 
-        // Keep original report header names.
-        String columns = Arrays.stream(headers)
-                .map(h -> "\"" + h + "\"")
+        // Step 6: Read actual database column names.
+        List<String> dbColumns = jdbc.queryForList("""
+                SELECT column_name
+                FROM information_schema.columns
+                WHERE table_schema = ?
+                  AND table_name = 'stg_primerx_drug_dispensed'
+                  AND column_name NOT IN (
+                      'upload_id',
+                      'source_row_number',
+                      'tenant_id',
+                      'pharmacy_key'
+                  )
+                ORDER BY ordinal_position
+                """, String.class, schema);
+
+        // Verify the database has the expected report columns.
+        if (dbColumns.size() != EXPECTED_HEADERS.size()
+                || !new HashSet<>(dbColumns)
+                        .equals(EXPECTED_HEADER_SET)) {
+
+            throw new IllegalStateException(
+                    "Drug Dispensed database schema mismatch");
+        }
+
+        // Step 7: Build INSERT using PostgreSQL column names.
+        String columns = dbColumns.stream()
+                .map(name -> "\"" + name.replace("\"", "\"\"") + "\"")
                 .collect(Collectors.joining(", "));
 
         String placeholders = String.join(
-                ", ", Collections.nCopies(67, "?"));
+                ", ",
+                Collections.nCopies(dbColumns.size() + 4, "?")
+        );
 
         String sql = "INSERT INTO " + schema
                 + ".stg_primerx_drug_dispensed "
@@ -105,25 +165,38 @@ public class DrugDispensedWorkflow implements ReportUploadWorkflow {
                 + "pharmacy_key, " + columns + ") "
                 + "VALUES (" + placeholders + ")";
 
-        // Insert every report row.
+        // Step 8: Insert rows in database column order.
         for (int i = 0; i < rows.size(); i++) {
 
-            Object[] values = new Object[67];
+            Object[] values = new Object[dbColumns.size() + 4];
 
             values[0] = receipt.uploadId();
             values[1] = (long) i + 2;
             values[2] = receipt.tenantId();
             values[3] = receipt.pharmacyKey();
 
-            System.arraycopy(rows.get(i), 0, values, 4, 63);
+            for (int j = 0; j < dbColumns.size(); j++) {
+
+                String dbColumn = dbColumns.get(j);
+                int reportIndex = reportPositions.get(dbColumn);
+
+                values[j + 4] = rows.get(i)[reportIndex];
+            }
 
             int inserted = jdbc.update(sql, values);
 
             if (inserted != 1) {
-                throw new IllegalStateException("Row insert failed");
+                throw new IllegalStateException(
+                        "Drug Dispensed row insert failed");
             }
         }
 
+        // Step 9: Return saved row count.
         return new ReportUploadResult.Processed(rows.size());
+    }
+
+    private ReportUploadResult invalidLayout() {
+        return new ReportUploadResult.Rejected(
+                ReportUploadResult.ErrorCode.INVALID_LAYOUT);
     }
 }
