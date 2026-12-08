@@ -1,4 +1,5 @@
 
+
 package com.analyticalrx.dataplatform.reportupload.service;
 
 import java.io.IOException;
@@ -167,8 +168,8 @@ public class ReportUploadService {
         // Step 1: Validate the request.
         validateUpload(user, pharmacyKey, reportType, file);
 
-        // Step 2: Generate a unique S3 object key containing
-        // the report type, UTC timestamp and UUID.
+        // Step 2: Generate a consistent S3 object key across environments.
+        // Format: incoming/<reportType>/<timestamp>_<uuid>
         String timestamp =
                 OBJECT_KEY_TIMESTAMP.format(Instant.now());
 
@@ -199,7 +200,8 @@ public class ReportUploadService {
         } catch (IOException | RuntimeException ex) {
 
             log.warn(
-                    "Report storage failed for object key: {} ({})",
+                    "Report storage failed: reportType={}, objectKey={}, reason={}",
+                    reportType,
                     objectKey,
                     ex.getClass().getSimpleName());
 
@@ -221,8 +223,9 @@ public class ReportUploadService {
 
         } catch (RuntimeException ex) {
 
-            log.error(
-                    "Unable to create receipt for stored object: {} ({})",
+            log.warn(
+                    "Report receipt creation failed: reportType={}, objectKey={}, reason={}",
+                    reportType,
                     objectKey,
                     ex.getClass().getSimpleName());
 
@@ -230,6 +233,14 @@ public class ReportUploadService {
                     HttpStatus.SERVICE_UNAVAILABLE,
                     "Unable to register uploaded file");
         }
+
+        // Log successful S3 storage and receipt creation.
+        log.info(
+                "Report upload saved: uploadId={}, reportType={}, status={}, objectKey={}",
+                receipt.uploadId(),
+                reportType,
+                receipt.status().name(),
+                objectKey);
 
         // Step 5: Return the PostgreSQL-generated upload ID.
         return new ReportUploadResponse(
