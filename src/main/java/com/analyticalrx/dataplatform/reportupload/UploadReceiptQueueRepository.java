@@ -5,11 +5,11 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import java.util.List;
 import java.util.Optional;
 
-final class UploadReceiptRepository {
+final class UploadReceiptQueueRepository {
 
     private final JdbcTemplate jdbc;
 
-    UploadReceiptRepository(JdbcTemplate jdbc) {
+    UploadReceiptQueueRepository(JdbcTemplate jdbc) {
         this.jdbc = jdbc;
     }
 

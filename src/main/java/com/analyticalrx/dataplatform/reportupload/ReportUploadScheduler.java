@@ -19,13 +19,13 @@ final class ReportUploadScheduler {
 
     private static final Logger log = LoggerFactory.getLogger(ReportUploadScheduler.class);
 
-    private final UploadReceiptRepository receipts;
+    private final UploadReceiptQueueRepository receipts;
     private final TransactionTemplate transaction;
     private final S3Client s3;
     private final String bucket;
     private final Map<String, ReportUploadWorkflow> workflowsByReportType = new HashMap<>();
 
-    ReportUploadScheduler(UploadReceiptRepository receipts, TransactionTemplate transaction, S3Client s3,
+    ReportUploadScheduler(UploadReceiptQueueRepository receipts, TransactionTemplate transaction, S3Client s3,
                           String bucket, List<ReportUploadWorkflow> workflows) {
         this.receipts = receipts;
         this.transaction = transaction;

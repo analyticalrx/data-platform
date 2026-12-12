@@ -39,7 +39,7 @@ class ReportUploadConfiguration {
             throw new IllegalArgumentException("Configure the S3 bucket for report uploads");
         }
 
-        UploadReceiptRepository receipts = new UploadReceiptRepository(jdbc);
+        UploadReceiptQueueRepository receipts = new UploadReceiptQueueRepository(jdbc);
         return new ReportUploadScheduler(receipts, transaction, s3, bucket, workflows);
     }
 }
