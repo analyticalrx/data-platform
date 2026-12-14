@@ -1,6 +1,6 @@
 # PrimeRx CSV imports for #74 and #76
 
-Review the mappings in #63 before applying the manual migration dated 2026-12-14. Set `app.report-uploads.prescription-csv-enabled=true` after migration. The upload API discovers both workflows automatically.
+Review the mappings in #63 and apply the manual migration dated 2026-12-14 before deploying the workers. The upload API discovers both workflows automatically.
 
 | Report | Input and synthetic row count | Tenant staging table | Proposed mapping |
 | --- | --- | --- | --- |

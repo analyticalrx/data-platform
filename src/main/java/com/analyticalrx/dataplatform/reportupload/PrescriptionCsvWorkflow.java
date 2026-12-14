@@ -24,7 +24,7 @@ import java.util.regex.Pattern;
 
 import static com.analyticalrx.dataplatform.reportupload.ReportUploadResult.ErrorCode.*;
 
-public class PrescriptionCsvWorkflow implements ReportUploadWorkflow {
+abstract class PrescriptionCsvWorkflow implements ReportUploadWorkflow {
     // PrimeRx repeats the labels before the detail values in every logical CSV record.
     enum Layout {
         RXS_NOT_PICKED_UP("stg_primerx_rxs_not_picked_up", "Page#:", "Rxs Not Picked Up Report from Date ",
