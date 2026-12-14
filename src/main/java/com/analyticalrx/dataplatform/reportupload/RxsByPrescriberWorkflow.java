@@ -1,6 +1,7 @@
 package com.analyticalrx.dataplatform.reportupload;
 
 import com.analyticalrx.dataplatform.auth.access.TenantSchemaResolver;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.apache.commons.csv.CSVException;
 import org.apache.commons.csv.CSVFormat;
 import org.apache.commons.csv.CSVParser;
@@ -27,6 +28,8 @@ import static com.analyticalrx.dataplatform.reportupload.ReportUploadResult.Erro
 
 @Component
 public class RxsByPrescriberWorkflow implements ReportUploadWorkflow {
+
+    private static final ObjectMapper JSON = new ObjectMapper();
 
     // PrimeRx repeats the labels before the detail values in each logical CSV record.
     private static final List<String> EXPECTED_LABELS = List.of(
@@ -78,7 +81,15 @@ public class RxsByPrescriberWorkflow implements ReportUploadWorkflow {
                 if (!QUANTITY.matcher(quantity).matches() || days < 0) {
                     return new ReportUploadResult.Rejected(INVALID_REPORT_DATA);
                 }
-                rows.add(new Detail(record.getRecordNumber(), new BigDecimal(quantity), days));
+                // Keep each parsed cell in order, including headers, totals and empty values.
+                String[] sourceCells = record.values();
+                for (String cell : sourceCells) {
+                    if (cell.indexOf(0) >= 0) {
+                        return new ReportUploadResult.Rejected(INVALID_REPORT_DATA);
+                    }
+                }
+                rows.add(new Detail(record.getRecordNumber(), new BigDecimal(quantity), days,
+                        JSON.writeValueAsString(sourceCells)));
             }
         } catch (NumberFormatException invalid) {
             return new ReportUploadResult.Rejected(INVALID_REPORT_DATA);
@@ -96,12 +107,12 @@ public class RxsByPrescriberWorkflow implements ReportUploadWorkflow {
 
         String insert = """
                 insert into %s.stg_primerx_rxs_by_prescriber
-                    (upload_id, source_row_number, tenant_id, pharmacy_key, quantity, days_supply)
-                values (?, ?, ?, ?, ?, ?)
+                    (upload_id, source_row_number, tenant_id, pharmacy_key, quantity, days_supply, source_cells)
+                values (?, ?, ?, ?, ?, ?, cast(? as jsonb))
                 """.formatted(schema);
         for (Detail row : rows) {
             if (jdbc.update(insert, receipt.uploadId(), row.number(), receipt.tenantId(),
-                    receipt.pharmacyKey(), row.quantity(), row.days()) != 1) {
+                    receipt.pharmacyKey(), row.quantity(), row.days(), row.sourceCells()) != 1) {
                 throw new IllegalStateException("Prescription report insert failed");
             }
         }
@@ -123,5 +134,6 @@ public class RxsByPrescriberWorkflow implements ReportUploadWorkflow {
                 && row.get(33).equals("Total Patients:");
     }
 
-    private record Detail(long number, BigDecimal quantity, int days) {}
+    private record Detail(long number, BigDecimal quantity, int days, String sourceCells) {
+    }
 }
