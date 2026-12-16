@@ -1,14 +1,14 @@
 package com.analyticalrx.dataplatform.reportupload;
 
 import com.analyticalrx.dataplatform.auth.access.TenantSchemaResolver;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import org.apache.commons.csv.CSVException;
 import org.apache.commons.csv.CSVFormat;
 import org.apache.commons.csv.CSVParser;
 import org.apache.commons.csv.CSVRecord;
 import org.apache.commons.io.input.BOMInputStream;
 import org.apache.commons.io.input.CloseShieldInputStream;
-import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.namedparam.MapSqlParameterSource;
+import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
@@ -29,8 +29,6 @@ import static com.analyticalrx.dataplatform.reportupload.ReportUploadResult.Erro
 @Component
 public class RxsByPrescriberWorkflow implements ReportUploadWorkflow {
 
-    private static final ObjectMapper JSON = new ObjectMapper();
-
     // PrimeRx repeats the labels before the detail values in each logical CSV record.
     private static final List<String> EXPECTED_LABELS = List.of(
             "PrescriberName", "RX#", "Ref#", "Fill Date", "PatientName",
@@ -39,10 +37,10 @@ public class RxsByPrescriberWorkflow implements ReportUploadWorkflow {
     private static final int QUANTITY_COLUMN = 22;
     private static final int DAYS_SUPPLY_COLUMN = 23;
     private static final Pattern QUANTITY = Pattern.compile("[0-9]{1,9}(?:\\.[0-9]{1,3})?");
-    private final JdbcTemplate jdbc;
+    private final NamedParameterJdbcTemplate jdbc;
     private final TenantSchemaResolver schemas;
 
-    public RxsByPrescriberWorkflow(JdbcTemplate jdbc, TenantSchemaResolver schemas) {
+    public RxsByPrescriberWorkflow(NamedParameterJdbcTemplate jdbc, TenantSchemaResolver schemas) {
         this.jdbc = jdbc;
         this.schemas = schemas;
     }
@@ -58,9 +56,11 @@ public class RxsByPrescriberWorkflow implements ReportUploadWorkflow {
         String schema = schemas.findActiveSchemaName(receipt.tenantId());
         String lookup = """
                 select display_name from %s.pharmacy
-                where tenant_id = ? and pharmacy_key = ? and status = 'active'
+                where tenant_id = :tenantId and pharmacy_key = :pharmacyKey and status = 'active'
                 """.formatted(schema);
-        List<String> names = jdbc.queryForList(lookup, String.class, receipt.tenantId(), receipt.pharmacyKey());
+        List<String> names = jdbc.queryForList(lookup,
+                new MapSqlParameterSource("tenantId", receipt.tenantId()).addValue("pharmacyKey", receipt.pharmacyKey()),
+                String.class);
         if (names.size() != 1 || names.getFirst().isBlank()) {
             return new ReportUploadResult.Rejected(PHARMACY_MISMATCH);
         }
@@ -81,15 +81,12 @@ public class RxsByPrescriberWorkflow implements ReportUploadWorkflow {
                 if (!QUANTITY.matcher(quantity).matches() || days < 0) {
                     return new ReportUploadResult.Rejected(INVALID_REPORT_DATA);
                 }
-                // Keep each parsed cell in order, including headers, totals and empty values.
-                String[] sourceCells = record.values();
-                for (String cell : sourceCells) {
+                for (String cell : record) {
                     if (cell.indexOf(0) >= 0) {
                         return new ReportUploadResult.Rejected(INVALID_REPORT_DATA);
                     }
                 }
-                rows.add(new Detail(record.getRecordNumber(), new BigDecimal(quantity), days,
-                        JSON.writeValueAsString(sourceCells)));
+                rows.add(new Detail(record, new BigDecimal(quantity), days));
             }
         } catch (NumberFormatException invalid) {
             return new ReportUploadResult.Rejected(INVALID_REPORT_DATA);
@@ -107,16 +104,56 @@ public class RxsByPrescriberWorkflow implements ReportUploadWorkflow {
 
         String insert = """
                 insert into %s.stg_primerx_rxs_by_prescriber
-                    (upload_id, source_row_number, tenant_id, pharmacy_key, quantity, days_supply, source_cells)
-                values (?, ?, ?, ?, ?, ?, cast(? as jsonb))
+                    (upload_id, source_row_number, tenant_id, pharmacy_key, quantity, days_supply,
+                     report_date, pharmacy_name, page_number, report_title,
+                     prescriber_name, rx_number, refill_number, fill_date, patient_name, drug_name, quantity_text,
+                     days_supply_text, insurance, price,
+                     prescriber_total_scripts, prescriber_total_patients, prescriber_total_price,
+                     report_total_scripts, report_total_patients, report_total_price)
+                values (:upload_id, :source_row_number, :tenant_id, :pharmacy_key, :quantity, :days_supply,
+                     :report_date, :pharmacy_name, :page_number, :report_title,
+                     :prescriber_name, :rx_number, :refill_number, :fill_date, :patient_name, :drug_name,
+                     :quantity_text, :days_supply_text, :insurance, :price,
+                     :prescriber_total_scripts, :prescriber_total_patients, :prescriber_total_price,
+                     :report_total_scripts, :report_total_patients, :report_total_price)
                 """.formatted(schema);
         for (Detail row : rows) {
-            if (jdbc.update(insert, receipt.uploadId(), row.number(), receipt.tenantId(),
-                    receipt.pharmacyKey(), row.quantity(), row.days(), row.sourceCells()) != 1) {
+            if (jdbc.update(insert, stagingValues(receipt, row)) != 1) {
                 throw new IllegalStateException("Prescription report insert failed");
             }
         }
         return new ReportUploadResult.Processed(rows.size());
+    }
+
+    private static MapSqlParameterSource stagingValues(UploadReceipt receipt, Detail row) {
+        CSVRecord record = row.record();
+        return new MapSqlParameterSource()
+                .addValue("upload_id", receipt.uploadId())
+                .addValue("source_row_number", record.getRecordNumber())
+                .addValue("tenant_id", receipt.tenantId())
+                .addValue("pharmacy_key", receipt.pharmacyKey())
+                .addValue("quantity", row.quantity())
+                .addValue("days_supply", row.days())
+                .addValue("report_date", record.get(1))
+                .addValue("pharmacy_name", record.get(2))
+                .addValue("page_number", record.get(4))
+                .addValue("report_title", record.get(5))
+                .addValue("prescriber_name", record.get(16))
+                .addValue("rx_number", record.get(17))
+                .addValue("refill_number", record.get(18))
+                .addValue("fill_date", record.get(19))
+                .addValue("patient_name", record.get(20))
+                .addValue("drug_name", record.get(21))
+                .addValue("quantity_text", record.get(22))
+                .addValue("days_supply_text", record.get(23))
+                .addValue("insurance", record.get(24))
+                .addValue("price", record.get(25))
+                .addValue("prescriber_total_scripts", record.get(27))
+                .addValue("prescriber_total_patients", record.get(29))
+                .addValue("prescriber_total_price", record.get(30))
+                .addValue("report_total_scripts", record.get(32))
+                .addValue("report_total_patients", record.get(34))
+                .addValue("report_total_price", record.get(35));
     }
 
     private static boolean matchesLayout(CSVRecord row) {
@@ -134,6 +171,6 @@ public class RxsByPrescriberWorkflow implements ReportUploadWorkflow {
                 && row.get(33).equals("Total Patients:");
     }
 
-    private record Detail(long number, BigDecimal quantity, int days, String sourceCells) {
+    private record Detail(CSVRecord record, BigDecimal quantity, int days) {
     }
 }
