@@ -6,3 +6,5 @@
 target/
 *.log
 .DS_Store
+# Local directory structure documentation
+/docs/report-processing-directory-structure.md
