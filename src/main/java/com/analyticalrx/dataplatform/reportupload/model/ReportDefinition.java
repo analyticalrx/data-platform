@@ -28,6 +28,20 @@ public enum ReportDefinition {
                     "TotRxAmount", "DrugLotNo", "LotExpiryDate",
                     "CompoundDrgName", "IOUReport", "PAYER_TYPE"
             )
+    ),
+
+    RX_FILLED_SUMMARY(
+            "stg_primerx_rx_filled_summary",
+            sameNameColumns(
+                    "Ins",
+                    "Rx Count",
+                    "Amount",
+                    "Copay",
+                    "Tot. Pats",
+                    "Profit",
+                    "SDRA(MFP):$"
+            )
+
     );
 
     private final String tableName;

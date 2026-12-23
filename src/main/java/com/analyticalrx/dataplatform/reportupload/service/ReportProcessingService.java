@@ -35,17 +35,29 @@ public class ReportProcessingService {
     }
 
     @Transactional(
-            propagation = Propagation.MANDATORY,
-            rollbackFor = IOException.class)
-    public ReportUploadResult process(
-            ReportDefinition definition,
-            UploadReceipt receipt,
-            InputStream report) throws IOException {
+        propagation = Propagation.MANDATORY,
+        rollbackFor = IOException.class)
+public ReportUploadResult process(
+        ReportDefinition definition,
+        UploadReceipt receipt,
+        InputStream report) throws IOException {
 
-        Optional<ParsedReport> parsed =
-                reportParser.parse(
-                        report,
-                        definition.expectedHeaders());
+    return process(definition, receipt, report, reportParser);
+}
+
+@Transactional(
+        propagation = Propagation.MANDATORY,
+        rollbackFor = IOException.class)
+public ReportUploadResult process(
+        ReportDefinition definition,
+        UploadReceipt receipt,
+        InputStream report,
+        ReportParser parser) throws IOException {
+
+    Optional<ParsedReport> parsed =
+            parser.parse(
+                    report,
+                    definition.expectedHeaders());
 
         if (parsed.isEmpty()) {
 
