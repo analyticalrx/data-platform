@@ -3,18 +3,24 @@ package com.analyticalrx.dataplatform.reportupload.service;
 import com.analyticalrx.dataplatform.auth.access.TenantSchemaResolver;
 import com.analyticalrx.dataplatform.reportupload.ReportUploadResult;
 import com.analyticalrx.dataplatform.reportupload.UploadReceipt;
+import com.analyticalrx.dataplatform.reportupload.exception.ReportFailureClassifier;
+import com.analyticalrx.dataplatform.reportupload.exception.ReportFailureClassifier.Code;
+import com.analyticalrx.dataplatform.reportupload.exception.ReportFailureClassifier.ContextualFailure;
+import com.analyticalrx.dataplatform.reportupload.exception.ReportFailureClassifier.Stage;
 import com.analyticalrx.dataplatform.reportupload.model.ParsedReport;
 import com.analyticalrx.dataplatform.reportupload.model.ReportDefinition;
 import com.analyticalrx.dataplatform.reportupload.repository.ReportRowRepository;
+import com.analyticalrx.dataplatform.reportupload.service.ReportParser.ValidationCode;
+import com.analyticalrx.dataplatform.reportupload.service.ReportParser.ValidationIssue;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.security.access.AccessDeniedException;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.List;
-import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
@@ -61,49 +67,39 @@ class ReportProcessingServiceTest {
     @Test
     void processesValidReport() throws IOException {
 
-        List<String> databaseColumns = databaseColumns();
+        List<String> columns = databaseColumns();
 
-        ParsedReport parsed =
-                createParsedReport(databaseColumns);
+        prepareParsedReport(columns);
+
+        prepareDatabaseColumns(columns);
 
         List<List<String>> expectedRows =
-                List.of(databaseColumns.stream()
+                List.of(columns.stream()
                         .map(this::valueFor)
                         .toList());
-
-        when(parser.parse(
-                report, DEFINITION.expectedHeaders()))
-                .thenReturn(Optional.of(parsed));
-
-        when(tenantResolver.findActiveSchemaName(1L))
-                .thenReturn(SCHEMA);
-
-        when(repository.findReportColumns(
-                SCHEMA, DEFINITION))
-                .thenReturn(databaseColumns);
 
         when(repository.insertRows(
                 SCHEMA,
                 DEFINITION,
                 receipt,
-                databaseColumns,
+                columns,
                 expectedRows))
                 .thenReturn(1);
 
-        ReportUploadResult result =
-                service.process(DEFINITION, receipt, report);
-
         assertEquals(
                 new ReportUploadResult.Processed(1),
-                result);
+                service.process(
+                        DEFINITION,
+                        receipt,
+                        report));
 
-        assertEquals(63, databaseColumns.size());
+        assertEquals(63, columns.size());
 
         verify(repository).insertRows(
                 SCHEMA,
                 DEFINITION,
                 receipt,
-                databaseColumns,
+                columns,
                 expectedRows);
     }
 
@@ -111,50 +107,37 @@ class ReportProcessingServiceTest {
     void mapsReorderedHeadersToDatabaseColumns()
             throws IOException {
 
-        List<String> databaseColumns = databaseColumns();
+        List<String> columns = databaseColumns();
 
-        List<String> reportHeaders =
-                databaseColumns.reversed();
+        prepareParsedReport(columns.reversed());
 
-        ParsedReport parsed =
-                createParsedReport(reportHeaders);
+        prepareDatabaseColumns(columns);
 
         List<List<String>> expectedRows =
-                List.of(databaseColumns.stream()
+                List.of(columns.stream()
                         .map(this::valueFor)
                         .toList());
-
-        when(parser.parse(
-                report, DEFINITION.expectedHeaders()))
-                .thenReturn(Optional.of(parsed));
-
-        when(tenantResolver.findActiveSchemaName(1L))
-                .thenReturn(SCHEMA);
-
-        when(repository.findReportColumns(
-                SCHEMA, DEFINITION))
-                .thenReturn(databaseColumns);
 
         when(repository.insertRows(
                 SCHEMA,
                 DEFINITION,
                 receipt,
-                databaseColumns,
+                columns,
                 expectedRows))
                 .thenReturn(1);
 
-        ReportUploadResult result =
-                service.process(DEFINITION, receipt, report);
-
         assertEquals(
                 new ReportUploadResult.Processed(1),
-                result);
+                service.process(
+                        DEFINITION,
+                        receipt,
+                        report));
 
         verify(repository).insertRows(
                 SCHEMA,
                 DEFINITION,
                 receipt,
-                databaseColumns,
+                columns,
                 expectedRows);
     }
 
@@ -162,17 +145,25 @@ class ReportProcessingServiceTest {
     void rejectsInvalidLayoutWithoutDatabaseAccess()
             throws IOException {
 
-        when(parser.parse(
-                report, DEFINITION.expectedHeaders()))
-                .thenReturn(Optional.empty());
+        List<ValidationIssue> issues = List.of(
+                new ValidationIssue(
+                        ValidationCode.MISSING_HEADER,
+                        1L,
+                        "Required header NDC is missing"));
 
-        ReportUploadResult result =
-                service.process(DEFINITION, receipt, report);
+        when(parser.parse(
+                report,
+                DEFINITION.expectedHeaders()))
+                .thenReturn(
+                        new ReportParser.InvalidLayout(issues));
 
         assertEquals(
                 new ReportUploadResult.Rejected(
                         ReportUploadResult.ErrorCode.INVALID_LAYOUT),
-                result);
+                service.process(
+                        DEFINITION,
+                        receipt,
+                        report));
 
         verifyNoInteractions(
                 tenantResolver,
@@ -180,27 +171,31 @@ class ReportProcessingServiceTest {
     }
 
     @Test
-    void rejectsDatabaseSchemaMismatch()
+    void classifiesDatabaseSchemaMismatch()
             throws IOException {
 
-        ParsedReport parsed =
-                createParsedReport(databaseColumns());
+        prepareParsedReport(databaseColumns());
 
-        when(parser.parse(
-                report, DEFINITION.expectedHeaders()))
-                .thenReturn(Optional.of(parsed));
+        prepareDatabaseColumns(List.of("NDC"));
 
-        when(tenantResolver.findActiveSchemaName(1L))
-                .thenReturn(SCHEMA);
-
-        when(repository.findReportColumns(
-                SCHEMA, DEFINITION))
-                .thenReturn(List.of("NDC"));
-
-        assertThrows(
-                IllegalStateException.class,
+        ContextualFailure failure = assertThrows(
+                ContextualFailure.class,
                 () -> service.process(
-                        DEFINITION, receipt, report));
+                        DEFINITION,
+                        receipt,
+                        report));
+
+        var diagnosis = ReportFailureClassifier.describe(
+                failure,
+                Stage.DATABASE_MAPPING);
+
+        assertEquals(
+                Code.DATABASE_SCHEMA_MISMATCH,
+                diagnosis.code());
+
+        assertEquals(
+                Stage.DATABASE_MAPPING,
+                diagnosis.stage());
 
         verify(repository, never()).insertRows(
                 anyString(),
@@ -211,57 +206,151 @@ class ReportProcessingServiceTest {
     }
 
     @Test
+    void classifiesTenantResolutionFailure()
+            throws IOException {
+
+        prepareParsedReport(databaseColumns());
+
+        AccessDeniedException cause =
+                new AccessDeniedException(
+                        "Synthetic tenant access failure");
+
+        when(tenantResolver.findActiveSchemaName(1L))
+                .thenThrow(cause);
+
+        ContextualFailure failure = assertThrows(
+                ContextualFailure.class,
+                () -> service.process(
+                        DEFINITION,
+                        receipt,
+                        report));
+
+        var diagnosis = ReportFailureClassifier.describe(
+                failure,
+                Stage.TENANT_RESOLUTION);
+
+        assertEquals(
+                Code.TENANT_SCHEMA_RESOLUTION_FAILED,
+                diagnosis.code());
+
+        assertEquals(
+                Stage.TENANT_RESOLUTION,
+                diagnosis.stage());
+
+        assertSame(cause, failure.getCause());
+
+        verifyNoInteractions(repository);
+    }
+
+    @Test
     void propagatesDatabaseWriteFailure()
             throws IOException {
 
-        List<String> databaseColumns = databaseColumns();
+        List<String> columns = databaseColumns();
 
-        ParsedReport parsed =
-                createParsedReport(databaseColumns);
+        prepareParsedReport(columns);
 
-        when(parser.parse(
-                report, DEFINITION.expectedHeaders()))
-                .thenReturn(Optional.of(parsed));
+        prepareDatabaseColumns(columns);
 
-        when(tenantResolver.findActiveSchemaName(1L))
-                .thenReturn(SCHEMA);
-
-        when(repository.findReportColumns(
-                SCHEMA, DEFINITION))
-                .thenReturn(databaseColumns);
+        IllegalStateException cause =
+                new IllegalStateException(
+                        "Synthetic database failure");
 
         when(repository.insertRows(
                 eq(SCHEMA),
                 eq(DEFINITION),
                 eq(receipt),
-                eq(databaseColumns),
+                eq(columns),
                 anyList()))
-                .thenThrow(
-                        new IllegalStateException(
-                                "Database write failed"));
+                .thenThrow(cause);
 
-        assertThrows(
+        IllegalStateException failure = assertThrows(
                 IllegalStateException.class,
                 () -> service.process(
-                        DEFINITION, receipt, report));
+                        DEFINITION,
+                        receipt,
+                        report));
+
+        assertSame(cause, failure);
     }
 
     @Test
     void propagatesInputStreamFailure()
             throws IOException {
 
-        when(parser.parse(
-                report, DEFINITION.expectedHeaders()))
-                .thenThrow(new IOException("Read failed"));
+        IOException cause =
+                new IOException("Synthetic read failure");
 
-        assertThrows(
+        when(parser.parse(
+                report,
+                DEFINITION.expectedHeaders()))
+                .thenThrow(cause);
+
+        IOException failure = assertThrows(
                 IOException.class,
                 () -> service.process(
-                        DEFINITION, receipt, report));
+                        DEFINITION,
+                        receipt,
+                        report));
+
+        assertSame(cause, failure);
+
+        assertEquals(
+                Code.REPORT_STREAM_FAILED,
+                ReportFailureClassifier.classify(failure));
 
         verifyNoInteractions(
                 tenantResolver,
                 repository);
+    }
+
+    @Test
+    void excludesRawExceptionMessagesFromDiagnosis() {
+
+        RuntimeException failure =
+                new RuntimeException("SENSITIVE_TEST_VALUE");
+
+        var diagnosis = ReportFailureClassifier.describe(
+                failure,
+                Stage.REPORT_PARSING);
+
+        assertEquals(
+                Code.UNEXPECTED_ERROR,
+                diagnosis.code());
+
+        assertFalse(
+                diagnosis.toString()
+                        .contains("SENSITIVE_TEST_VALUE"));
+    }
+
+    private void prepareParsedReport(
+            List<String> headers) throws IOException {
+
+        List<String> row = headers.stream()
+                .map(this::valueFor)
+                .toList();
+
+        ParsedReport parsed = new ParsedReport(
+                headers,
+                List.of(row));
+
+        when(parser.parse(
+                report,
+                DEFINITION.expectedHeaders()))
+                .thenReturn(
+                        new ReportParser.Success(parsed));
+    }
+
+    private void prepareDatabaseColumns(
+            List<String> columns) {
+
+        when(tenantResolver.findActiveSchemaName(1L))
+                .thenReturn(SCHEMA);
+
+        when(repository.findReportColumns(
+                SCHEMA,
+                DEFINITION))
+                .thenReturn(columns);
     }
 
     private List<String> databaseColumns() {
@@ -270,18 +359,6 @@ class ReportProcessingServiceTest {
                 .stream()
                 .sorted()
                 .toList();
-    }
-
-    private ParsedReport createParsedReport(
-            List<String> headers) {
-
-        List<String> row = headers.stream()
-                .map(this::valueFor)
-                .toList();
-
-        return new ParsedReport(
-                headers,
-                List.of(row));
     }
 
     private String valueFor(String header) {

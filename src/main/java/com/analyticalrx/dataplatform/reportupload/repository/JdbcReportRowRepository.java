@@ -1,8 +1,13 @@
 package com.analyticalrx.dataplatform.reportupload.repository;
 
 import com.analyticalrx.dataplatform.reportupload.UploadReceipt;
+import com.analyticalrx.dataplatform.reportupload.exception.ReportFailureClassifier;
+import com.analyticalrx.dataplatform.reportupload.exception.ReportFailureClassifier.Code;
+import com.analyticalrx.dataplatform.reportupload.exception.ReportFailureClassifier.ContextualFailure;
+import com.analyticalrx.dataplatform.reportupload.exception.ReportFailureClassifier.Stage;
 import com.analyticalrx.dataplatform.reportupload.model.ReportDefinition;
 
+import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Repository;
 
@@ -11,7 +16,8 @@ import java.util.List;
 import java.util.stream.Collectors;
 
 @Repository
-public class JdbcReportRowRepository implements ReportRowRepository {
+public class JdbcReportRowRepository
+        implements ReportRowRepository {
 
     private final JdbcTemplate jdbc;
 
@@ -50,16 +56,18 @@ public class JdbcReportRowRepository implements ReportRowRepository {
             List<String> databaseColumns,
             List<List<String>> orderedRows) {
 
+        validateRowWidths(databaseColumns, orderedRows);
+
         String sql = buildInsertSql(
                 schema,
                 definition.tableName(),
                 databaseColumns);
 
-        validateRowWidths(databaseColumns, orderedRows);
-
         int insertedRows = 0;
 
         for (int i = 0; i < orderedRows.size(); i++) {
+
+            long recordNumber = (long) i + 2;
 
             List<String> row = orderedRows.get(i);
 
@@ -67,7 +75,7 @@ public class JdbcReportRowRepository implements ReportRowRepository {
                     new Object[databaseColumns.size() + 4];
 
             values[0] = receipt.uploadId();
-            values[1] = (long) i + 2;
+            values[1] = recordNumber;
             values[2] = receipt.tenantId();
             values[3] = receipt.pharmacyKey();
 
@@ -75,17 +83,60 @@ public class JdbcReportRowRepository implements ReportRowRepository {
                 values[j + 4] = row.get(j);
             }
 
-            int inserted = jdbc.update(sql, values);
+            int inserted;
+
+            try {
+
+                inserted = jdbc.update(sql, values);
+
+            } catch (DataAccessException failure) {
+
+                throw new ContextualFailure(
+                        ReportFailureClassifier.classify(failure),
+                        Stage.REPORT_PERSISTENCE,
+                        recordNumber,
+                        "Insert failed for table "
+                                + schema + "." + definition.tableName(),
+                        failure);
+            }
 
             if (inserted != 1) {
-                throw new IllegalStateException(
-                        "Report row insert failed");
+
+                throw new ContextualFailure(
+                        Code.ROW_COUNT_MISMATCH,
+                        Stage.REPORT_PERSISTENCE,
+                        recordNumber,
+                        "Expected 1 inserted row but received "
+                                + inserted,
+                        null);
             }
 
             insertedRows += inserted;
         }
 
         return insertedRows;
+    }
+
+    private void validateRowWidths(
+            List<String> databaseColumns,
+            List<List<String>> rows) {
+
+        for (int i = 0; i < rows.size(); i++) {
+
+            List<String> row = rows.get(i);
+
+            if (row.size() != databaseColumns.size()) {
+
+                throw new ContextualFailure(
+                        Code.MAPPED_ROW_WIDTH_MISMATCH,
+                        Stage.DATABASE_MAPPING,
+                        (long) i + 2,
+                        "Expected " + databaseColumns.size()
+                                + " mapped columns but received "
+                                + row.size(),
+                        null);
+            }
+        }
     }
 
     private String buildInsertSql(
@@ -100,7 +151,8 @@ public class JdbcReportRowRepository implements ReportRowRepository {
         String placeholders = String.join(
                 ", ",
                 Collections.nCopies(
-                        databaseColumns.size() + 4, "?"));
+                        databaseColumns.size() + 4,
+                        "?"));
 
         return "INSERT INTO "
                 + quoteIdentifier(schema)
@@ -109,19 +161,6 @@ public class JdbcReportRowRepository implements ReportRowRepository {
                 + " (upload_id, source_row_number, tenant_id, "
                 + "pharmacy_key, " + columns + ") "
                 + "VALUES (" + placeholders + ")";
-    }
-
-    private void validateRowWidths(
-            List<String> databaseColumns,
-            List<List<String>> rows) {
-
-        for (List<String> row : rows) {
-
-            if (row.size() != databaseColumns.size()) {
-                throw new IllegalArgumentException(
-                        "Mapped row column count mismatch");
-            }
-        }
     }
 
     private String quoteIdentifier(String identifier) {
