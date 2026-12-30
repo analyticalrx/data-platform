@@ -71,12 +71,12 @@ transaction. Tenant and pharmacy come from the upload receipt.
 | Report header | Staging column | Conversion |
 | --- | --- | --- |
 | `NDC` | `ndc` | Keep all 11 digits as text. |
-| `RefDuedate` | `refill_due_at` | Parse the timestamp and its UTC offset. |
+| `RefDuedate` | `refill_due_at` | Store `MM/dd/yyyy` calendar dates at midnight UTC. ISO timestamps with an explicit offset retain their instant. |
 | `Quant` | `quantity` | Parse a positive decimal with up to three fractional digits. |
 | `DAYS` | `days_supply` | Parse a nonnegative whole number. |
 
-The worker also stores the upload ID and source row number. Patient,
-prescriber, and prescription identifiers are excluded from the projection.
+The worker also stores the upload ID and source row number. It reads only the
+four report headers listed above and ignores all other report columns.
 The staging table keeps the report's due date independent of the canonical
 event timestamp. Review the field map through
 [#63](https://github.com/analyticalrx/data-platform/issues/63) before applying

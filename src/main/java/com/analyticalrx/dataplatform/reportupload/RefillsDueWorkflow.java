@@ -20,10 +20,15 @@ import java.io.UncheckedIOException;
 import java.math.BigDecimal;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
+import java.time.LocalDate;
 import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
+import java.time.format.ResolverStyle;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 import java.util.regex.Pattern;
 
@@ -33,6 +38,8 @@ public class RefillsDueWorkflow implements ReportUploadWorkflow {
     private static final Set<String> REQUIRED_HEADERS = Set.of("NDC", "RefDuedate", "Quant", "DAYS");
     private static final Pattern NDC = Pattern.compile("[0-9]{11}");
     private static final Pattern QUANTITY = Pattern.compile("[0-9]{1,9}(?:\\.[0-9]{1,3})?");
+    private static final DateTimeFormatter EXPORT_DATE_FORMAT = DateTimeFormatter.ofPattern("MM/dd/uuuu", Locale.ROOT)
+            .withResolverStyle(ResolverStyle.STRICT);
     private static final CSVFormat REFILLS_DUE_FORMAT = CSVFormat.TDF.builder()
             .setHeader()
             .setSkipHeaderRecord(true)
@@ -118,7 +125,7 @@ public class RefillsDueWorkflow implements ReportUploadWorkflow {
         }
 
         try {
-            OffsetDateTime dueAt = OffsetDateTime.parse(record.get("RefDuedate"));
+            OffsetDateTime dueAt = parseDueDate(record.get("RefDuedate"));
             BigDecimal quantity = new BigDecimal(quantityText);
             int daysSupply = Integer.parseInt(record.get("DAYS"));
             if (quantity.signum() <= 0 || daysSupply < 0) {
@@ -128,6 +135,13 @@ public class RefillsDueWorkflow implements ReportUploadWorkflow {
         } catch (DateTimeParseException | NumberFormatException invalid) {
             throw new InvalidReport(ReportUploadResult.ErrorCode.INVALID_REPORT_DATA);
         }
+    }
+
+    private static OffsetDateTime parseDueDate(String value) {
+        if (value.contains("/")) {
+            return LocalDate.parse(value, EXPORT_DATE_FORMAT).atStartOfDay().atOffset(ZoneOffset.UTC);
+        }
+        return OffsetDateTime.parse(value);
     }
 
     private record RefillRow(long sourceRowNumber, String ndc, OffsetDateTime dueAt, BigDecimal quantity, int daysSupply) {
