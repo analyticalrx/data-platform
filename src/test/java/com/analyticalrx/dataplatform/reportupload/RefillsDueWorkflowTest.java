@@ -10,6 +10,7 @@ import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
+import java.time.LocalDate;
 import java.time.OffsetDateTime;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -29,14 +30,16 @@ class RefillsDueWorkflowTest {
 
     @ParameterizedTest
     @CsvSource({
-            "10/31/2024, 2024-10-31T00:00Z",
-            "2024-10-31T08:15:00-04:00, 2024-10-31T08:15-04:00"
+            "10/31/2024, 2024-10-31T00:00Z, 2024-10-31",
+            "2024-10-31T08:15:00-04:00, 2024-10-31T08:15-04:00, "
     })
-    void storesTheDueDateWithTheApprovedFields(String exportValue, String expectedTimestamp) throws IOException {
+    void storesTheDueDateWithTheApprovedFields(
+            String exportValue, String expectedTimestamp, LocalDate expectedReportedDate) throws IOException {
         when(tenantSchemas.findActiveSchemaName(34L)).thenReturn("tenant_test");
         OffsetDateTime expectedDueAt = OffsetDateTime.parse(expectedTimestamp);
         when(jdbc.update(contains("insert into tenant_test.stg_primerx_refills_due"), eq(12L), eq(1L),
-                eq(34L), eq("test-pharmacy"), eq("01234567890"), eq(expectedDueAt), eq(new BigDecimal("30")), eq(30)))
+                eq(34L), eq("test-pharmacy"), eq("01234567890"), eq(expectedDueAt), eq(new BigDecimal("30")), eq(30),
+                eq(expectedReportedDate)))
                 .thenReturn(1);
 
         ReportUploadResult result = workflow.process(receipt, report("""
@@ -46,7 +49,8 @@ class RefillsDueWorkflowTest {
 
         assertEquals(new ReportUploadResult.Processed(1), result);
         verify(jdbc).update(contains("insert into tenant_test.stg_primerx_refills_due"), eq(12L), eq(1L),
-                eq(34L), eq("test-pharmacy"), eq("01234567890"), eq(expectedDueAt), eq(new BigDecimal("30")), eq(30));
+                eq(34L), eq("test-pharmacy"), eq("01234567890"), eq(expectedDueAt), eq(new BigDecimal("30")), eq(30),
+                eq(expectedReportedDate));
     }
 
     @Test
