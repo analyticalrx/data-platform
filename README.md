@@ -16,6 +16,7 @@ Start with:
 
 - [Run locally](#local-setup) for environment setup and startup commands.
 - [Implemented UI API contract](docs/ui-api-contract.md) for current integration behavior.
+- [Architecture decision log](docs/architecture-decisions.md) for design decisions and handoff status.
 - [Backend documentation index](docs/README.md) for migrations and service references.
 - [Central documentation map](https://github.com/analyticalrx/analytical-rx-documentation/blob/main/documentation-map.md) for onboarding, shared AWS/database setup, and system designs.
 
