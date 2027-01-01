@@ -1,5 +1,6 @@
 package com.analyticalrx.dataplatform.dashboard.repository;
 
+import java.math.BigDecimal;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.util.List;
@@ -15,6 +16,8 @@ import org.springframework.stereotype.Repository;
 import com.analyticalrx.dataplatform.auth.access.TenantSchemaResolver;
 import com.analyticalrx.dataplatform.auth.model.PlatformUserDetails;
 import com.analyticalrx.dataplatform.config.TenantRlsContext;
+import com.analyticalrx.dataplatform.dashboard.model.DashboardResponse.PayerSummary;
+import com.analyticalrx.dataplatform.dashboard.model.DashboardResponse.TopDrugSummary;
 import com.analyticalrx.dataplatform.dashboard.model.DashboardResponse.TrendPoint;
 
 @Repository
@@ -25,6 +28,21 @@ public class DashboardRepository {
                                 Instant latestImportedAt) {}
 
     public record TaskCounts(long openCount, long overdueCount) {}
+
+    public record StoreFillSummary(
+            String pharmacyKey,
+            long totalRxCount,
+            long pickedUpRxCount,
+            long notPickedUpRxCount,
+            long uniquePatientCount,
+            BigDecimal totalRevenue
+    ) {}
+
+    public record StorePaymentSummary(
+            String pharmacyKey,
+            BigDecimal insurancePaidAmount,
+            BigDecimal patientCopayAmount
+    ) {}
 
     private final NamedParameterJdbcTemplate jdbc;
     private final TenantRlsContext tenantRls;
@@ -65,6 +83,160 @@ public class DashboardRepository {
                                 rs.getObject("latest_business_date", LocalDate.class),
                                 rs.getObject("latest_imported_at", java.time.OffsetDateTime.class).toInstant()))
                         .stream().collect(Collectors.toMap(StoreActivity::pharmacyKey, Function.identity())));
+    }
+
+    public Map<String, StoreFillSummary> fillSummaryByStore(PlatformUserDetails user, List<String> pharmacyKeys,
+                                                            LocalDate startDate, LocalDate endDate) {
+        if (!tenantRls.isV2Enabled()) {
+            return Map.of();
+        }
+        String sql = """
+                select p.pharmacy_key,
+                       count(*) as total_rx_count,
+                       count(*) filter (where f.picked_up_flag = true) as picked_up_count,
+                       count(*) filter (where f.picked_up_flag = false and f.reversed_flag = false) as not_picked_up_count,
+                       count(distinct f.patient_id) as unique_patient_count,
+                       coalesce(sum(f.net_total_amount) filter (where f.reversed_flag = false), 0) as total_revenue
+                from app.prescription_fill f
+                join app.pharmacy p on p.id = f.pharmacy_id and p.tenant_id = f.tenant_id
+                where f.tenant_id = :tenantId and p.status = 'active'
+                  and p.pharmacy_key in (:pharmacyKeys)
+                  and coalesce(
+                      (f.date_filled at time zone coalesce(p.time_zone, 'UTC'))::date,
+                      (f.last_event_at at time zone coalesce(p.time_zone, 'UTC'))::date,
+                      (f.created_at at time zone coalesce(p.time_zone, 'UTC'))::date
+                  ) between :startDate and :endDate
+                group by p.pharmacy_key
+                """;
+        return tenantRls.executeInTenant(user.tenantId(), () ->
+                jdbc.query(sql, params(user, pharmacyKeys, startDate, endDate),
+                        (rs, row) -> new StoreFillSummary(
+                                rs.getString("pharmacy_key"),
+                                rs.getLong("total_rx_count"),
+                                rs.getLong("picked_up_count"),
+                                rs.getLong("not_picked_up_count"),
+                                rs.getLong("unique_patient_count"),
+                                rs.getBigDecimal("total_revenue")))
+                        .stream().collect(Collectors.toMap(StoreFillSummary::pharmacyKey, Function.identity())));
+    }
+
+    public Map<String, StorePaymentSummary> paymentSummaryByStore(PlatformUserDetails user, List<String> pharmacyKeys,
+                                                                  LocalDate startDate, LocalDate endDate) {
+        if (!tenantRls.isV2Enabled()) {
+            return Map.of();
+        }
+        String sql = """
+                select p.pharmacy_key,
+                       coalesce(sum(ep.paid_amount) filter (where ep.payment_type = 'insurance'), 0) as insurance_paid,
+                       coalesce(sum(coalesce(ep.copay_paid_amount, ep.patient_responsibility_amount, 0)), 0) as patient_copay
+                from app.event_payment ep
+                join app.pharmacy_event e on e.id = ep.pharmacy_event_id and e.tenant_id = ep.tenant_id
+                join app.pharmacy p on p.id = ep.pharmacy_id and p.tenant_id = ep.tenant_id
+                where ep.tenant_id = :tenantId and p.status = 'active'
+                  and p.pharmacy_key in (:pharmacyKeys)
+                  and e.business_date between :startDate and :endDate
+                group by p.pharmacy_key
+                """;
+        return tenantRls.executeInTenant(user.tenantId(), () ->
+                jdbc.query(sql, params(user, pharmacyKeys, startDate, endDate),
+                        (rs, row) -> new StorePaymentSummary(
+                                rs.getString("pharmacy_key"),
+                                rs.getBigDecimal("insurance_paid"),
+                                rs.getBigDecimal("patient_copay")))
+                        .stream().collect(Collectors.toMap(StorePaymentSummary::pharmacyKey, Function.identity())));
+    }
+
+    public Map<String, Long> openIdentityReviewCountsByStore(PlatformUserDetails user, List<String> pharmacyKeys) {
+        if (!tenantRls.isV2Enabled()) {
+            return Map.of();
+        }
+        String sql = """
+                select p.pharmacy_key, count(*) as open_reviews
+                from app.patient_identity_review r
+                join app.pharmacy p on p.id = r.pharmacy_id and p.tenant_id = r.tenant_id
+                where r.tenant_id = :tenantId and r.status = 'OPEN'
+                  and p.pharmacy_key in (:pharmacyKeys)
+                group by p.pharmacy_key
+                """;
+        var p = new MapSqlParameterSource()
+                .addValue("tenantId", user.tenantId())
+                .addValue("pharmacyKeys", pharmacyKeys);
+        return tenantRls.executeInTenant(user.tenantId(), () ->
+                jdbc.query(sql, p, (rs, row) -> Map.entry(rs.getString("pharmacy_key"), rs.getLong("open_reviews")))
+                        .stream().collect(Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue)));
+    }
+
+    public List<TopDrugSummary> topDrugs(PlatformUserDetails user, List<String> pharmacyKeys,
+                                         LocalDate startDate, LocalDate endDate, int limit) {
+        if (!tenantRls.isV2Enabled() || pharmacyKeys.isEmpty()) {
+            return List.of();
+        }
+        int safeLimit = Math.max(1, Math.min(limit, 50));
+        String sql = """
+                select d.ndc,
+                       coalesce(d.drug_name, d.generic_name, d.brand_name, 'Unknown Drug') as drug_name,
+                       count(*) as fill_count,
+                       coalesce(sum(f.quantity_dispensed), 0) as total_quantity,
+                       coalesce(sum(f.net_total_amount) filter (where f.reversed_flag = false), 0) as total_revenue
+                from app.prescription_fill f
+                join app.drug d on d.id = f.drug_id and d.tenant_id = f.tenant_id
+                join app.pharmacy p on p.id = f.pharmacy_id and p.tenant_id = f.tenant_id
+                where f.tenant_id = :tenantId and p.status = 'active'
+                  and p.pharmacy_key in (:pharmacyKeys)
+                  and coalesce(
+                      (f.date_filled at time zone coalesce(p.time_zone, 'UTC'))::date,
+                      (f.last_event_at at time zone coalesce(p.time_zone, 'UTC'))::date,
+                      (f.created_at at time zone coalesce(p.time_zone, 'UTC'))::date
+                  ) between :startDate and :endDate
+                group by d.ndc, coalesce(d.drug_name, d.generic_name, d.brand_name, 'Unknown Drug')
+                order by fill_count desc, total_revenue desc, drug_name asc
+                limit :limit
+                """;
+        var p = params(user, pharmacyKeys, startDate, endDate).addValue("limit", safeLimit);
+        return tenantRls.executeInTenant(user.tenantId(), () ->
+                jdbc.query(sql, p, (rs, row) -> new TopDrugSummary(
+                        rs.getString("ndc"),
+                        rs.getString("drug_name"),
+                        rs.getLong("fill_count"),
+                        rs.getBigDecimal("total_quantity"),
+                        rs.getBigDecimal("total_revenue"))));
+    }
+
+    public List<PayerSummary> topPayers(PlatformUserDetails user, List<String> pharmacyKeys,
+                                        LocalDate startDate, LocalDate endDate, int limit) {
+        if (!tenantRls.isV2Enabled() || pharmacyKeys.isEmpty()) {
+            return List.of();
+        }
+        int safeLimit = Math.max(1, Math.min(limit, 50));
+        String sql = """
+                select coalesce(py.payer_name, initcap(ep.payment_type)) as payer_name,
+                       py.payer_bin,
+                       py.payer_pcn,
+                       count(*) as claim_count,
+                       coalesce(sum(ep.billed_amount), 0) as billed_amount,
+                       coalesce(sum(ep.paid_amount), 0) as paid_amount,
+                       coalesce(sum(coalesce(ep.copay_paid_amount, ep.patient_responsibility_amount, 0)), 0) as copay_amount
+                from app.event_payment ep
+                join app.pharmacy_event e on e.id = ep.pharmacy_event_id and e.tenant_id = ep.tenant_id
+                join app.pharmacy p on p.id = ep.pharmacy_id and p.tenant_id = ep.tenant_id
+                left join app.payer py on py.id = ep.payer_id and py.tenant_id = ep.tenant_id
+                where ep.tenant_id = :tenantId and p.status = 'active'
+                  and p.pharmacy_key in (:pharmacyKeys)
+                  and e.business_date between :startDate and :endDate
+                group by coalesce(py.payer_name, initcap(ep.payment_type)), py.payer_bin, py.payer_pcn
+                order by paid_amount desc, claim_count desc, payer_name asc
+                limit :limit
+                """;
+        var p = params(user, pharmacyKeys, startDate, endDate).addValue("limit", safeLimit);
+        return tenantRls.executeInTenant(user.tenantId(), () ->
+                jdbc.query(sql, p, (rs, row) -> new PayerSummary(
+                        rs.getString("payer_name"),
+                        rs.getString("payer_bin"),
+                        rs.getString("payer_pcn"),
+                        rs.getLong("claim_count"),
+                        rs.getBigDecimal("billed_amount"),
+                        rs.getBigDecimal("paid_amount"),
+                        rs.getBigDecimal("copay_amount"))));
     }
 
     public List<TrendPoint> eventTrend(PlatformUserDetails user, List<String> pharmacyKeys,
