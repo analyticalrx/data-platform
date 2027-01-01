@@ -12,11 +12,13 @@ import com.analyticalrx.dataplatform.identity.SourceIntegrationConfigRepository;
 import com.analyticalrx.dataplatform.identity.SourceRxReferenceResolver.RxFillResolutionResult;
 import com.analyticalrx.dataplatform.reconciliation.MinimizedWebhookEnvelope;
 import com.analyticalrx.dataplatform.webhook.V2CanonicalWebhookWriter.CanonicalWriteResult;
+import com.analyticalrx.dataplatform.webhook.V2CanonicalWebhookWriter.PaymentObservation;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Propagation;
@@ -121,7 +123,7 @@ public class ProcessedWebhookMessageProcessor {
     private final ObjectMapper objectMapper;
 
     public ProcessedWebhookMessageProcessor(
-            JdbcTemplate jdbc,
+            @Qualifier("ingestionJdbcTemplate") JdbcTemplate jdbc,
             SourceIntegrationConfigRepository integrationConfigs,
             V2PatientIdentityService patientService,
             V2SourceRxReferenceService sourceRxService,
@@ -299,7 +301,8 @@ public class ProcessedWebhookMessageProcessor {
                 needsReview
         );
 
-        CanonicalWriteResult writeResult = canonicalWriter.writeCanonicalEvent(envelope);
+        List<PaymentObservation> payments = extractPayments(payloadNode, envelope);
+        CanonicalWriteResult writeResult = canonicalWriter.writeCanonicalEvent(envelope, payments);
         log.info("Consumed processed webhook message {} for tenant {} (event={}, duplicate={}, quality={})",
                 effectiveMessageId, tenantId, envelope.canonicalEventType(),
                 writeResult.duplicate(), envelope.dataQualityStatus());
@@ -799,6 +802,71 @@ public class ProcessedWebhookMessageProcessor {
         } catch (NumberFormatException ignored) {
             return null;
         }
+    }
+
+    private List<PaymentObservation> extractPayments(JsonNode payloadNode, MinimizedWebhookEnvelope envelope) {
+        List<PaymentObservation> results = new ArrayList<>();
+        JsonNode payRecords = payloadNode.get("RxPayRecords");
+        if (payRecords != null && payRecords.isArray() && !payRecords.isEmpty()) {
+            int seqIndex = 0;
+            for (JsonNode rec : payRecords) {
+                if (!rec.isObject()) {
+                    continue;
+                }
+                seqIndex++;
+                String payerName = firstCleanText(rec, "InsuranceName", "PayerName", "PlanName", "InsName");
+                String payerBin = firstCleanText(rec, "BIN", "PayerBIN", "BinNo");
+                String payerPcn = firstCleanText(rec, "PCN", "PayerPCN", "PcnNo");
+                BigDecimal billed = firstDecimal(rec, "BilledAmount", "AmountBilled", "TotalAmount");
+                BigDecimal paid = firstDecimal(rec, "PaidAmount", "InsPaid", "AmountPaid");
+                BigDecimal patResp = firstDecimal(rec, "PatientPay", "PatPay", "PatientResponsibility");
+                BigDecimal copay = firstDecimal(rec, "Copay", "CopayPaid", "CopayAmount");
+                String status = firstCleanText(rec, "Status", "PaymentStatus", "ClaimStatus");
+
+                boolean hasPayer = payerName != null || payerBin != null || payerPcn != null;
+                String paymentType = hasPayer ? "insurance" : "patient_pay";
+                String sequence = hasPayer
+                        ? (seqIndex == 1 ? "primary" : seqIndex == 2 ? "secondary" : "tertiary")
+                        : "patient";
+
+                results.add(new PaymentObservation(
+                        paymentType, sequence, payerName, payerBin, payerPcn,
+                        billed, paid, patResp, copay, status
+                ));
+            }
+            return results;
+        }
+
+        // Cash fallback when RxPayRecords is absent/empty on a billed cash fill.
+        if (envelope.totalAmount() != null && envelope.billType() != null
+                && envelope.billType().toUpperCase(Locale.ROOT).contains("CASH")) {
+            results.add(new PaymentObservation(
+                    "cash", "cash", null, null, null,
+                    envelope.totalAmount(), envelope.totalAmount(), envelope.totalAmount(), null,
+                    envelope.rxStatus()
+            ));
+        }
+        return results;
+    }
+
+    private static String firstCleanText(JsonNode node, String... fields) {
+        for (String field : fields) {
+            String val = cleanText(node.get(field));
+            if (val != null) {
+                return val;
+            }
+        }
+        return null;
+    }
+
+    private static BigDecimal firstDecimal(JsonNode node, String... fields) {
+        for (String field : fields) {
+            BigDecimal val = parseDecimal(node.get(field));
+            if (val != null) {
+                return val;
+            }
+        }
+        return null;
     }
 
     private static String cleanText(JsonNode node) {

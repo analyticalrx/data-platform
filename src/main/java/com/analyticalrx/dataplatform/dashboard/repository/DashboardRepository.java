@@ -7,12 +7,14 @@ import java.util.Map;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.namedparam.MapSqlParameterSource;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.stereotype.Repository;
 
 import com.analyticalrx.dataplatform.auth.access.TenantSchemaResolver;
 import com.analyticalrx.dataplatform.auth.model.PlatformUserDetails;
+import com.analyticalrx.dataplatform.config.TenantRlsContext;
 import com.analyticalrx.dataplatform.dashboard.model.DashboardResponse.TrendPoint;
 
 @Repository
@@ -25,16 +27,21 @@ public class DashboardRepository {
     public record TaskCounts(long openCount, long overdueCount) {}
 
     private final NamedParameterJdbcTemplate jdbc;
-    private final TenantSchemaResolver schemaResolver;
+    private final TenantRlsContext tenantRls;
+
+    @Autowired
+    public DashboardRepository(NamedParameterJdbcTemplate jdbc, TenantRlsContext tenantRls) {
+        this.jdbc = jdbc;
+        this.tenantRls = tenantRls;
+    }
 
     public DashboardRepository(NamedParameterJdbcTemplate jdbc, TenantSchemaResolver schemaResolver) {
-        this.jdbc = jdbc;
-        this.schemaResolver = schemaResolver;
+        this(jdbc, TenantRlsContext.legacyOnly(schemaResolver));
     }
 
     public Map<String, StoreActivity> activityByStore(PlatformUserDetails user, List<String> pharmacyKeys,
                                                       LocalDate startDate, LocalDate endDate) {
-        String schema = schemaResolver.findActiveSchemaName(user);
+        String schema = tenantRls.canonicalSchema(user.tenantId());
         String sql = """
                 select p.pharmacy_key, count(*) as event_count,
                        count(*) filter (where e.canonical_event_type = 'claim_billed') as billed_count,
@@ -50,18 +57,19 @@ public class DashboardRepository {
                   and e.business_date between :startDate and :endDate
                 group by p.pharmacy_key
                 """.formatted(schema, schema);
-        return jdbc.query(sql, params(user, pharmacyKeys, startDate, endDate),
-                (rs, row) -> new StoreActivity(rs.getString("pharmacy_key"), rs.getLong("event_count"),
-                        rs.getLong("billed_count"), rs.getLong("rejected_count"),
-                        rs.getLong("reversed_count"), rs.getLong("partial_count"),
-                        rs.getObject("latest_business_date", LocalDate.class),
-                        rs.getObject("latest_imported_at", java.time.OffsetDateTime.class).toInstant()))
-                .stream().collect(Collectors.toMap(StoreActivity::pharmacyKey, Function.identity()));
+        return tenantRls.executeInTenant(user.tenantId(), () ->
+                jdbc.query(sql, params(user, pharmacyKeys, startDate, endDate),
+                        (rs, row) -> new StoreActivity(rs.getString("pharmacy_key"), rs.getLong("event_count"),
+                                rs.getLong("billed_count"), rs.getLong("rejected_count"),
+                                rs.getLong("reversed_count"), rs.getLong("partial_count"),
+                                rs.getObject("latest_business_date", LocalDate.class),
+                                rs.getObject("latest_imported_at", java.time.OffsetDateTime.class).toInstant()))
+                        .stream().collect(Collectors.toMap(StoreActivity::pharmacyKey, Function.identity())));
     }
 
     public List<TrendPoint> eventTrend(PlatformUserDetails user, List<String> pharmacyKeys,
                                        LocalDate startDate, LocalDate endDate) {
-        String schema = schemaResolver.findActiveSchemaName(user);
+        String schema = tenantRls.canonicalSchema(user.tenantId());
         String sql = """
                 select e.business_date, count(*) as event_count
                 from %s.pharmacy_event e
@@ -71,13 +79,14 @@ public class DashboardRepository {
                   and e.business_date between :startDate and :endDate
                 group by e.business_date order by e.business_date
                 """.formatted(schema, schema);
-        return jdbc.query(sql, params(user, pharmacyKeys, startDate, endDate),
-                (rs, row) -> new TrendPoint(rs.getObject("business_date", LocalDate.class),
-                        rs.getLong("event_count")));
+        return tenantRls.executeInTenant(user.tenantId(), () ->
+                jdbc.query(sql, params(user, pharmacyKeys, startDate, endDate),
+                        (rs, row) -> new TrendPoint(rs.getObject("business_date", LocalDate.class),
+                                rs.getLong("event_count"))));
     }
 
     public Map<String, TaskCounts> taskCountsByStore(PlatformUserDetails user, List<String> pharmacyKeys) {
-        String schema = schemaResolver.findActiveSchemaName(user);
+        String schema = tenantRls.stagingSchema(user.tenantId());
         String sql = """
                 select pharmacy_key, count(*) as open_count,
                        count(*) filter (where due_at < now()) as overdue_count

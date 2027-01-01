@@ -201,6 +201,18 @@ class ProcessedWebhookSchedulerIntegrationTest {
                     "DaysSupply": 30,
                     "QtyDispensed": 30,
                     "TotalRxAmount": 42.50,
+                    "RxPayRecords": [
+                      {
+                        "InsuranceName": "Synthetic Health Plan",
+                        "BIN": "610014",
+                        "PCN": "SYNTHPCN",
+                        "BilledAmount": 42.50,
+                        "PaidAmount": 32.50,
+                        "PatientPay": 10.00,
+                        "CopayPaid": 10.00,
+                        "Status": "PAID"
+                      }
+                    ],
                     "Pharmacy": { "NPINo": "1336916493", "NABP": "5840942" },
                     "Patient": { "PatientNo": "009911", "FirstName": "Alice", "LastName": "Synthetic" },
                     "Drug": { "NDC": "00093-7180-01", "DrugName": "Atorvastatin 20mg" }
@@ -263,6 +275,8 @@ class ProcessedWebhookSchedulerIntegrationTest {
             assertEquals(1, ingestionJdbc.queryForObject("select count(*) from restricted.source_rx_reference where rx_no = '700101'", Integer.class));
             assertEquals(1, ingestionJdbc.queryForObject("select count(*) from app.ingestion_event where source_event_id = 'msg-billed-001'", Integer.class));
             assertEquals(1, ingestionJdbc.queryForObject("select count(*) from app.pharmacy_event where canonical_event_type = 'claim_billed'", Integer.class));
+            assertEquals(1, ingestionJdbc.queryForObject("select count(*) from app.payer where payer_bin = '610014'", Integer.class));
+            assertEquals(1, ingestionJdbc.queryForObject("select count(*) from app.event_payment where payment_type = 'insurance' and paid_amount = 32.50", Integer.class));
             assertEquals(1, ingestionJdbc.queryForObject("select count(*) from app.prescription_fill where picked_up_flag = false", Integer.class));
             return ingestionJdbc.queryForObject("select patient_id from app.prescription_fill limit 1", Long.class);
         });

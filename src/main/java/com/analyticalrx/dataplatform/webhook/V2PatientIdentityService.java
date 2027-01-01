@@ -8,6 +8,7 @@ import com.analyticalrx.dataplatform.identity.PatientIdentifierKeyRing.KeyedLook
 import com.analyticalrx.dataplatform.identity.PatientResolutionResult;
 import com.analyticalrx.dataplatform.identity.PatientResolutionResult.ResolutionOutcome;
 import com.analyticalrx.dataplatform.identity.SourceIdentifierParser.ParsedIdentifier;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Propagation;
@@ -39,7 +40,10 @@ public class V2PatientIdentityService {
     private final JdbcTemplate jdbc;
     private final PatientIdentifierKeyRing keyRing;
 
-    public V2PatientIdentityService(JdbcTemplate jdbc, PatientIdentifierKeyRing keyRing) {
+    public V2PatientIdentityService(
+            @Qualifier("ingestionJdbcTemplate") JdbcTemplate jdbc,
+            PatientIdentifierKeyRing keyRing
+    ) {
         this.jdbc = jdbc;
         this.keyRing = keyRing;
     }

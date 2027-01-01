@@ -4,6 +4,7 @@ import com.analyticalrx.dataplatform.identity.IdentityProvenance;
 import com.analyticalrx.dataplatform.identity.IdentityReviewReason;
 import com.analyticalrx.dataplatform.identity.SourceIdentifierParser.ParsedIdentifier;
 import com.analyticalrx.dataplatform.identity.SourceRxReferenceResolver.RxFillResolutionResult;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Propagation;
@@ -35,7 +36,10 @@ public class V2SourceRxReferenceService {
     private final V2PatientIdentityService patientService;
     private final SecureRandom secureRandom = new SecureRandom();
 
-    public V2SourceRxReferenceService(JdbcTemplate jdbc, V2PatientIdentityService patientService) {
+    public V2SourceRxReferenceService(
+            @Qualifier("ingestionJdbcTemplate") JdbcTemplate jdbc,
+            V2PatientIdentityService patientService
+    ) {
         this.jdbc = jdbc;
         this.patientService = patientService;
     }

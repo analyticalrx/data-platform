@@ -33,7 +33,7 @@ class ProcessedWebhookConfiguration {
             @Value("${app.webhook-consumer.queue-url}") String queueUrl,
             @Value("${app.webhook-consumer.max-messages:10}") int maxMessages,
             @Value("${app.webhook-consumer.wait-time-seconds:10}") int waitTimeSeconds,
-            TransactionTemplate transaction,
+            @Qualifier("ingestionTransactionTemplate") TransactionTemplate transaction,
             ProcessedWebhookMessageProcessor processor
     ) {
         if (queueUrl == null || queueUrl.isBlank()) {

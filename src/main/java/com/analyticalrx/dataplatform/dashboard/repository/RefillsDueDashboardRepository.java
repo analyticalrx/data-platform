@@ -2,9 +2,11 @@ package com.analyticalrx.dataplatform.dashboard.repository;
 
 import com.analyticalrx.dataplatform.auth.access.TenantSchemaResolver;
 import com.analyticalrx.dataplatform.auth.model.PlatformUserDetails;
+import com.analyticalrx.dataplatform.config.TenantRlsContext;
 import com.analyticalrx.dataplatform.dashboard.model.RefillsDueSnapshot;
 import com.analyticalrx.dataplatform.dashboard.model.RefillsDueSnapshot.Counts;
 import com.analyticalrx.dataplatform.dashboard.model.RefillsDueSnapshot.Status;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.stereotype.Repository;
 
@@ -18,18 +20,24 @@ import java.util.Map;
 @Repository
 public class RefillsDueDashboardRepository {
     private final NamedParameterJdbcTemplate jdbc;
-    private final TenantSchemaResolver tenantSchemas;
+    private final TenantRlsContext tenantRls;
+
+    @Autowired
+    public RefillsDueDashboardRepository(NamedParameterJdbcTemplate jdbc, TenantRlsContext tenantRls) {
+        this.jdbc = jdbc;
+        this.tenantRls = tenantRls;
+    }
 
     public RefillsDueDashboardRepository(NamedParameterJdbcTemplate jdbc, TenantSchemaResolver tenantSchemas) {
-        this.jdbc = jdbc;
-        this.tenantSchemas = tenantSchemas;
+        this(jdbc, TenantRlsContext.legacyOnly(tenantSchemas));
     }
 
     public List<RefillsDueSnapshot> findSnapshots(PlatformUserDetails user, List<String> pharmacyKeys, Instant openedAt) {
         if (pharmacyKeys.isEmpty()) {
             return List.of();
         }
-        String schema = tenantSchemas.findActiveSchemaName(user);
+        String canonicalSchema = tenantRls.canonicalSchema(user.tenantId());
+        String stagingSchema = tenantRls.stagingSchema(user.tenantId());
         String sql = """
                 with pharmacy_dates as (
                     select p.id, p.tenant_id, p.pharmacy_key, p.display_name, zone.name as time_zone,
@@ -56,7 +64,7 @@ public class RefillsDueDashboardRepository {
                     with candidates as (
                         select r.source_row_number, r.verified_fill_reference_token,
                                coalesce(r.reported_due_date, (r.refill_due_at at time zone p.time_zone)::date) as due_on
-                        from %1$s.stg_primerx_refills_due r
+                        from %2$s.stg_primerx_refills_due r
                         where r.upload_id = upload.upload_id and r.tenant_id = p.tenant_id
                           and r.pharmacy_key = p.pharmacy_key and p.today is not null
                           and not exists (
@@ -79,10 +87,10 @@ public class RefillsDueDashboardRepository {
                     from due_dates
                 ) totals on upload.upload_id is not null
                 order by p.display_name, p.pharmacy_key
-                """.formatted(schema);
+                """.formatted(canonicalSchema, stagingSchema);
         var parameters = Map.of("tenantId", user.tenantId(), "pharmacyKeys", pharmacyKeys,
                 "openedAt", openedAt.atOffset(ZoneOffset.UTC));
-        return jdbc.query(sql, parameters, (row, index) -> {
+        return tenantRls.executeInTenant(user.tenantId(), () -> jdbc.query(sql, parameters, (row, index) -> {
             LocalDate today = row.getObject("today", LocalDate.class);
             OffsetDateTime submittedAt = row.getObject("created_at", OffsetDateTime.class);
             Status status = Status.AVAILABLE;
@@ -97,6 +105,6 @@ public class RefillsDueDashboardRepository {
             return new RefillsDueSnapshot(row.getString("pharmacy_key"), row.getString("display_name"), status,
                     row.getString("time_zone"), today, row.getObject("week_ends_on", LocalDate.class),
                     submittedAt == null ? null : submittedAt.toInstant(), counts);
-        });
+        }));
     }
 }

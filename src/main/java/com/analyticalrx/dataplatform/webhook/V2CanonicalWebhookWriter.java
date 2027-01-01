@@ -1,11 +1,13 @@
 package com.analyticalrx.dataplatform.webhook;
 
 import com.analyticalrx.dataplatform.reconciliation.MinimizedWebhookEnvelope;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.math.BigDecimal;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.OffsetDateTime;
@@ -16,11 +18,26 @@ import java.util.Objects;
 
 /**
  * Persists PHI-minimized webhook envelopes idempotently into the V2 app.* canonical tables:
- * app.drug, app.ingestion_event, app.pharmacy_event, and app.prescription_fill.
+ * app.drug, app.payer, app.ingestion_event, app.pharmacy_event, app.event_payment,
+ * and app.prescription_fill.
  * Assumes the caller has set transaction-local RLS context (app.tenant_id).
  */
 @Service
 public class V2CanonicalWebhookWriter {
+
+    public record PaymentObservation(
+            String paymentType,
+            String payerSequence,
+            String payerName,
+            String payerBin,
+            String payerPcn,
+            BigDecimal billedAmount,
+            BigDecimal paidAmount,
+            BigDecimal patientResponsibilityAmount,
+            BigDecimal copayPaidAmount,
+            String paymentStatus
+    ) {
+    }
 
     public record CanonicalWriteResult(
             long ingestionEventId,
@@ -32,12 +49,20 @@ public class V2CanonicalWebhookWriter {
 
     private final JdbcTemplate jdbc;
 
-    public V2CanonicalWebhookWriter(JdbcTemplate jdbc) {
+    public V2CanonicalWebhookWriter(@Qualifier("ingestionJdbcTemplate") JdbcTemplate jdbc) {
         this.jdbc = jdbc;
     }
 
     @Transactional(propagation = Propagation.REQUIRED)
     public CanonicalWriteResult writeCanonicalEvent(MinimizedWebhookEnvelope envelope) {
+        return writeCanonicalEvent(envelope, List.of());
+    }
+
+    @Transactional(propagation = Propagation.REQUIRED)
+    public CanonicalWriteResult writeCanonicalEvent(
+            MinimizedWebhookEnvelope envelope,
+            List<PaymentObservation> payments
+    ) {
         Objects.requireNonNull(envelope, "envelope is required");
 
         List<Long> existingIngestion = jdbc.queryForList(
@@ -158,12 +183,104 @@ public class V2CanonicalWebhookWriter {
                 envelope.dataQualityStatus()
         );
 
+        if (pharmacyEventId != null && payments != null && !payments.isEmpty()) {
+            persistPayments(envelope, pharmacyEventId, payments);
+        }
+
         Long fillId = null;
         if (envelope.prescriptionReferenceToken() != null && envelope.fillReferenceToken() != null) {
             fillId = upsertPrescriptionFill(envelope, drugId, pharmacyEventId, effectiveEventTimestamp, reversalFlag);
         }
 
         return new CanonicalWriteResult(resolvedIngestionId, pharmacyEventId, fillId, false);
+    }
+
+    private void persistPayments(
+            MinimizedWebhookEnvelope envelope,
+            long pharmacyEventId,
+            List<PaymentObservation> payments
+    ) {
+        for (PaymentObservation payment : payments) {
+            if (payment == null || payment.paymentType() == null) {
+                continue;
+            }
+            Long payerId = "cash".equals(payment.paymentType())
+                    ? null
+                    : upsertPayerIfPresent(envelope, payment);
+
+            jdbc.update(
+                    """
+                    insert into app.event_payment (
+                        tenant_id, pharmacy_id, pharmacy_event_id, payer_id,
+                        payment_type, payer_sequence, billed_amount, paid_amount,
+                        patient_responsibility_amount, copay_paid_amount, payment_status
+                    )
+                    values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    on conflict (tenant_id, pharmacy_event_id, payment_type, coalesce(payer_sequence, ''))
+                    do nothing
+                    """,
+                    envelope.tenantId(),
+                    envelope.pharmacyId(),
+                    pharmacyEventId,
+                    payerId,
+                    payment.paymentType(),
+                    payment.payerSequence(),
+                    payment.billedAmount(),
+                    payment.paidAmount(),
+                    payment.patientResponsibilityAmount(),
+                    payment.copayPaidAmount(),
+                    payment.paymentStatus()
+            );
+        }
+    }
+
+    private Long upsertPayerIfPresent(MinimizedWebhookEnvelope envelope, PaymentObservation payment) {
+        if (payment.payerBin() == null && payment.payerPcn() == null && payment.payerName() == null) {
+            return null;
+        }
+        String binKey = payment.payerBin() == null ? "" : payment.payerBin();
+        String pcnKey = payment.payerPcn() == null ? "" : payment.payerPcn();
+        String nameKey = payment.payerName() == null ? "" : payment.payerName();
+
+        List<Long> existing = jdbc.queryForList(
+                """
+                select id from app.payer
+                where tenant_id = ? and source_system = ?
+                  and coalesce(payer_bin, '') = ?
+                  and coalesce(payer_pcn, '') = ?
+                  and coalesce(payer_name, '') = ?
+                """,
+                Long.class,
+                envelope.tenantId(),
+                envelope.sourceSystem(),
+                binKey,
+                pcnKey,
+                nameKey
+        );
+        if (!existing.isEmpty()) {
+            jdbc.update(
+                    "update app.payer set last_seen_at = now(), updated_at = now() where tenant_id = ? and id = ?",
+                    envelope.tenantId(),
+                    existing.getFirst()
+            );
+            return existing.getFirst();
+        }
+
+        return jdbc.queryForObject(
+                """
+                insert into app.payer (
+                    tenant_id, source_system, payer_type, payer_name, payer_bin, payer_pcn
+                )
+                values (?, ?, 'insurance', ?, ?, ?)
+                returning id
+                """,
+                Long.class,
+                envelope.tenantId(),
+                envelope.sourceSystem(),
+                payment.payerName(),
+                payment.payerBin(),
+                payment.payerPcn()
+        );
     }
 
     private Long upsertPrescriptionFill(
