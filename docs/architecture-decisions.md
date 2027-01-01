@@ -146,3 +146,31 @@ and may expire. The issue links and commit IDs carry the work history.
 3. **Unconfirmed pilot `PatientNo` numbering authority and leading-zero rule**: Confirm with PrimeRx whether multi-store pilot pharmacies share one `PatientNo` sequence (`INSTALLATION`) or assign numbers per store (`PHARMACY`, current safe default), and confirm whether leading zeros can differ between exports and webhooks.
 4. **Lambda pipeline alignment**: Complete [primerx-receiver-lambda-service#3](https://github.com/analyticalrx/primerx-receiver-lambda-service/issues/3) (`meta.integrationKey`, `ERxReceived` detection, null/malformed guards, PHI-safe error logs) and [primerx-processing-lambda-service#7](https://github.com/analyticalrx/primerx-processing-lambda-service/issues/7) (guide shapes without `PharmacyId`, root `PatientCreated`/`PatientInfoUpdated`, pre-minimization identity resolution, full PHI stripping, archive-before-publish concurrency fix, and safe logging from `cff4680`), plus wire `data-platform#42` scheduler consumption.
 5. **Managed keys, governance, and migrations**: Provision separate AWS KMS HMAC lookup and AES-256-GCM encryption keys, confirm BAA/retention/break-glass retrieval rules, apply `2026-12-30-refills-due-dashboard.sql` and `2026-12-30-patient-identity-and-refill-reconciliation.sql` to the target environment, and configure each pilot pharmacy's `time_zone` and `source_integration_config`. [Staging artifacts #107](https://github.com/analyticalrx/data-platform/issues/107)
+
+---
+
+## V2 Core Schema Rollout & Processed-Webhook Scheduler (January 1, 2027)
+
+### Architectural decisions locked
+
+1. **V2 3-schema + `FORCE ROW LEVEL SECURITY` applied to Dev RDS (`analyticalrx`)**:
+   - Applied [apply-v2-core-to-existing-dev.sql](../database/v2-core-schema/apply-v2-core-to-existing-dev.sql) transactionally (dry-run `ROLLBACK`, then `COMMIT`, recorded in commit `5439e65`).
+   - Created `app` (9 safe canonical tables) and `restricted` (4 PHI/raw-archive tables), all with `updated_at` triggers and `FORCE ROW LEVEL SECURITY` (`tenant_id = control_plane.current_tenant_id()`).
+   - Seeded `app.pharmacy` from `tenant_analyticalrx_dev.pharmacy` (4 Dev stores) and left all `tenant_analyticalrx_dev.stg_primerx_*` report staging tables and `control_plane.upload_receipt` untouched.
+   - Bound `analyticalrx_data_platform_password_rw` -> `arx_api_rw` (`app.*` only; verified fail-closed RLS and `permission denied for schema restricted`) and `analyticalrx_app_rw` -> `arx_ingestion_rw` (`app.*` + `restricted.*`).
+2. **`data-platform` owns internal `patient.id` and `fill_reference_token` generation**:
+   - Rather than duplicating `PatientIdentifierKeyRing` and identity resolution inside the Processor Lambda, `data-platform` remains the single identity authority for webhooks, report uploads, and future SFTP/bulk imports.
+   - Current end-to-end flow: `API Gateway -> Receiver Lambda -> Intake SQS -> Processor Lambda (archives raw JSON + strips PHI -> Processed SQS) -> data-platform ProcessedWebhookScheduler -> V2 app.* + restricted.*`.
+   - `ProcessedWebhookMessageProcessor` reads the archived raw payload from `restricted.raw_payload_archive` by `message_id` (or archives the SQS body directly if the Processor Lambda is ever removed), sets `set_config('app.tenant_id', ?, true)`, resolves `app.patient.id` and `fill_reference_token`, writes idempotent canonical rows (`app.drug`, `app.ingestion_event`, `app.pharmacy_event`, `app.prescription_fill`), and deletes the SQS message only after DB commit.
+3. **Lambda fixes completed locally (not yet deployed to AWS)**:
+   - `primerx-receiver-lambda-service` (`fix/guide-validation-auth-and-safe-logs`, `48c8814`): `"PrimeRx:<integrationKey>"`, custom auth header, null/malformed guards, `ERxReceived` detection, PHI-safe logs. Verified 9/9 guide fixtures + 7 negative cases.
+   - `primerx-processing-lambda-service` (`fix/guide-routing-and-phi-minimization`, `2f10f54`): allowlist PHI stripping on inner `payload`, root patient events, `ERxReceived` routing, trusted NPI/NABP check, archive-before-publish `ON CONFLICT DO NOTHING`, PHI-safe logs. Verified 9/9 guide fixtures locally and on rolled-back AWS Dev RDS.
+
+### Verification results (January 1, 2027)
+
+- **Isolated PostgreSQL & unit test suite (`./mvnw -o test -Dtest='!DataplatformApplicationTests'`)**: **36 tests run, 0 failures, 0 errors, 0 skipped**:
+  - `ProcessedWebhookSchedulerIntegrationTest` (3/3 passing on ephemeral PostgreSQL running V2 migrations and `arx_ingestion_rw` `NOBYPASSRLS`):
+    1. Polls PHI-stripped `RxBilled` message from mock SQS, loads archived raw payload from `restricted.raw_payload_archive`, resolves `app.patient.id` + `fill_reference_token`, writes `app.ingestion_event`/`app.pharmacy_event`/`app.prescription_fill`, deletes SQS message after commit; idempotent redelivery creates zero duplicates; subsequent `RxPickedUp` matches the same `patient_id` and updates `app.prescription_fill.picked_up_flag = true`.
+    2. Failed message (unknown `integrationKey`) rolls back and is NOT deleted from SQS so visibility retry/DLQ handles it.
+    3. Direct intake fallback (un-archived `PatientCreated` message) archives into `restricted.raw_payload_archive`, resolves `app.patient.id`, writes `app.ingestion_event`, and deletes the SQS message.
+  - `V2CoreSchemaRlsVerificationTest` (4/4), `PatientIdentityAndRefillReconciliationIntegrationTest` (7/7), plus 22 unit tests.

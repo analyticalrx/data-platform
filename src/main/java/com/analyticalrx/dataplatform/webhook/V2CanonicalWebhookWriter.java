@@ -1,0 +1,323 @@
+package com.analyticalrx.dataplatform.webhook;
+
+import com.analyticalrx.dataplatform.reconciliation.MinimizedWebhookEnvelope;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Propagation;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.OffsetDateTime;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
+import java.util.List;
+import java.util.Objects;
+
+/**
+ * Persists PHI-minimized webhook envelopes idempotently into the V2 app.* canonical tables:
+ * app.drug, app.ingestion_event, app.pharmacy_event, and app.prescription_fill.
+ * Assumes the caller has set transaction-local RLS context (app.tenant_id).
+ */
+@Service
+public class V2CanonicalWebhookWriter {
+
+    public record CanonicalWriteResult(
+            long ingestionEventId,
+            Long pharmacyEventId,
+            Long prescriptionFillId,
+            boolean duplicate
+    ) {
+    }
+
+    private final JdbcTemplate jdbc;
+
+    public V2CanonicalWebhookWriter(JdbcTemplate jdbc) {
+        this.jdbc = jdbc;
+    }
+
+    @Transactional(propagation = Propagation.REQUIRED)
+    public CanonicalWriteResult writeCanonicalEvent(MinimizedWebhookEnvelope envelope) {
+        Objects.requireNonNull(envelope, "envelope is required");
+
+        List<Long> existingIngestion = jdbc.queryForList(
+                """
+                select id from app.ingestion_event
+                where tenant_id = ? and source_system = ? and idempotency_key = ?
+                """,
+                Long.class,
+                envelope.tenantId(),
+                envelope.sourceSystem(),
+                envelope.idempotencyKey()
+        );
+        if (!existingIngestion.isEmpty()) {
+            long ingestionId = existingIngestion.getFirst();
+            List<Long> existingEvents = jdbc.queryForList(
+                    "select id from app.pharmacy_event where tenant_id = ? and ingestion_event_id = ?",
+                    Long.class,
+                    envelope.tenantId(),
+                    ingestionId
+            );
+            Long existingEventId = existingEvents.isEmpty() ? null : existingEvents.getFirst();
+            return new CanonicalWriteResult(ingestionId, existingEventId, null, true);
+        }
+
+        Long drugId = upsertDrugIfPresent(envelope);
+
+        Long ingestionEventId = jdbc.queryForObject(
+                """
+                insert into app.ingestion_event (
+                    tenant_id, pharmacy_id, patient_id, source_system, source_event_id,
+                    source_event_type, receiver_request_id, idempotency_key,
+                    source_rx_reference_id, raw_payload_archive_id, received_at,
+                    processed_at, status, phi_suppression_status
+                )
+                values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, now(), 'processed', 'suppressed')
+                on conflict (tenant_id, source_system, idempotency_key)
+                do update set updated_at = app.ingestion_event.updated_at
+                returning id
+                """,
+                Long.class,
+                envelope.tenantId(),
+                envelope.pharmacyId(),
+                envelope.internalPatientId(),
+                envelope.sourceSystem(),
+                envelope.messageId(),
+                envelope.sourceEventType(),
+                envelope.requestId(),
+                envelope.idempotencyKey(),
+                envelope.sourceRxReferenceId(),
+                envelope.rawPayloadArchiveId(),
+                toOffsetUtc(envelope.receivedAt())
+        );
+        long resolvedIngestionId = Objects.requireNonNull(
+                ingestionEventId, "Failed to persist app.ingestion_event");
+
+        if (envelope.pharmacyId() == null) {
+            return new CanonicalWriteResult(resolvedIngestionId, null, null, false);
+        }
+
+        ZoneId pharmacyZone = resolvePharmacyZone(envelope.tenantId(), envelope.pharmacyId());
+        Instant effectiveEventTimestamp = firstNonNull(
+                envelope.datePickedUp(),
+                envelope.dateFilled(),
+                envelope.dateOrdered(),
+                envelope.receivedAt()
+        );
+        LocalDate businessDate = effectiveEventTimestamp.atZone(pharmacyZone).toLocalDate();
+        boolean reversalFlag = "claim_reversed".equals(envelope.canonicalEventType());
+
+        Long pharmacyEventId = jdbc.queryForObject(
+                """
+                insert into app.pharmacy_event (
+                    tenant_id, pharmacy_id, ingestion_event_id, drug_id,
+                    source_system, source_event_type, canonical_event_type,
+                    event_timestamp, business_date,
+                    prescription_reference_token, fill_reference_token,
+                    date_ordered, date_filled, date_picked_up, picked_up_flag,
+                    days_supply, auth_refills,
+                    quantity_ordered, quantity_dispensed, quantity_remaining,
+                    rx_status, bill_type, delivery_method,
+                    label_printed_flag, copay_collected_flag, prescriber_npi,
+                    total_amount, reversal_flag, data_quality_status
+                )
+                values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                on conflict (tenant_id, ingestion_event_id)
+                do update set updated_at = app.pharmacy_event.updated_at
+                returning id
+                """,
+                Long.class,
+                envelope.tenantId(),
+                envelope.pharmacyId(),
+                resolvedIngestionId,
+                drugId,
+                envelope.sourceSystem(),
+                envelope.sourceEventType(),
+                envelope.canonicalEventType(),
+                toOffsetUtc(effectiveEventTimestamp),
+                businessDate,
+                envelope.prescriptionReferenceToken(),
+                envelope.fillReferenceToken(),
+                toOffsetUtc(envelope.dateOrdered()),
+                toOffsetUtc(envelope.dateFilled()),
+                toOffsetUtc(envelope.datePickedUp()),
+                envelope.pickedUpFlag(),
+                envelope.daysSupply(),
+                envelope.authRefills(),
+                envelope.quantityOrdered(),
+                envelope.quantityDispensed(),
+                envelope.quantityRemaining(),
+                envelope.rxStatus(),
+                envelope.billType(),
+                envelope.deliveryMethod(),
+                envelope.labelPrintedFlag(),
+                envelope.copayCollectedFlag(),
+                envelope.prescriberNpi(),
+                envelope.totalAmount(),
+                reversalFlag,
+                envelope.dataQualityStatus()
+        );
+
+        Long fillId = null;
+        if (envelope.prescriptionReferenceToken() != null && envelope.fillReferenceToken() != null) {
+            fillId = upsertPrescriptionFill(envelope, drugId, pharmacyEventId, effectiveEventTimestamp, reversalFlag);
+        }
+
+        return new CanonicalWriteResult(resolvedIngestionId, pharmacyEventId, fillId, false);
+    }
+
+    private Long upsertPrescriptionFill(
+            MinimizedWebhookEnvelope envelope,
+            Long drugId,
+            Long pharmacyEventId,
+            Instant effectiveEventTimestamp,
+            boolean reversalFlag
+    ) {
+        boolean pickedUp = Boolean.TRUE.equals(envelope.pickedUpFlag())
+                || "fulfillment_picked_up".equals(envelope.canonicalEventType());
+
+        return jdbc.queryForObject(
+                """
+                insert into app.prescription_fill (
+                    tenant_id, pharmacy_id, patient_id, drug_id, source_system,
+                    prescription_reference_token, fill_reference_token,
+                    latest_pharmacy_event_id, latest_canonical_event_type,
+                    date_ordered, date_filled, date_picked_up,
+                    picked_up_flag, reversed_flag,
+                    days_supply, quantity_dispensed, net_total_amount, last_event_at
+                )
+                values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                on conflict (tenant_id, pharmacy_id, fill_reference_token)
+                do update set
+                    patient_id = coalesce(app.prescription_fill.patient_id, excluded.patient_id),
+                    drug_id = coalesce(excluded.drug_id, app.prescription_fill.drug_id),
+                    latest_pharmacy_event_id = excluded.latest_pharmacy_event_id,
+                    latest_canonical_event_type = excluded.latest_canonical_event_type,
+                    date_ordered = coalesce(excluded.date_ordered, app.prescription_fill.date_ordered),
+                    date_filled = coalesce(excluded.date_filled, app.prescription_fill.date_filled),
+                    date_picked_up = coalesce(excluded.date_picked_up, app.prescription_fill.date_picked_up),
+                    picked_up_flag = app.prescription_fill.picked_up_flag or excluded.picked_up_flag,
+                    reversed_flag = case
+                        when excluded.reversed_flag then true
+                        when excluded.latest_canonical_event_type = 'claim_billed' then false
+                        else app.prescription_fill.reversed_flag
+                    end,
+                    days_supply = coalesce(excluded.days_supply, app.prescription_fill.days_supply),
+                    quantity_dispensed = coalesce(excluded.quantity_dispensed, app.prescription_fill.quantity_dispensed),
+                    net_total_amount = coalesce(excluded.net_total_amount, app.prescription_fill.net_total_amount),
+                    last_event_at = greatest(coalesce(app.prescription_fill.last_event_at, excluded.last_event_at), excluded.last_event_at),
+                    updated_at = now()
+                returning id
+                """,
+                Long.class,
+                envelope.tenantId(),
+                envelope.pharmacyId(),
+                envelope.internalPatientId(),
+                drugId,
+                envelope.sourceSystem(),
+                envelope.prescriptionReferenceToken(),
+                envelope.fillReferenceToken(),
+                pharmacyEventId,
+                envelope.canonicalEventType(),
+                toOffsetUtc(envelope.dateOrdered()),
+                toOffsetUtc(envelope.dateFilled()),
+                toOffsetUtc(envelope.datePickedUp()),
+                pickedUp,
+                reversalFlag,
+                envelope.daysSupply(),
+                envelope.quantityDispensed(),
+                envelope.totalAmount(),
+                toOffsetUtc(effectiveEventTimestamp)
+        );
+    }
+
+    private Long upsertDrugIfPresent(MinimizedWebhookEnvelope envelope) {
+        String normalizedNdc = normalizeElevenDigitNdc(envelope.drugNdc());
+        if (normalizedNdc == null && envelope.drugName() == null) {
+            return null;
+        }
+        if (normalizedNdc != null) {
+            List<Long> existing = jdbc.queryForList(
+                    "select id from app.drug where tenant_id = ? and source_system = ? and ndc = ?",
+                    Long.class,
+                    envelope.tenantId(),
+                    envelope.sourceSystem(),
+                    normalizedNdc
+            );
+            if (!existing.isEmpty()) {
+                jdbc.update(
+                        """
+                        update app.drug
+                        set drug_name = coalesce(drug_name, ?),
+                            form = coalesce(form, ?),
+                            manufacturer_name = coalesce(manufacturer_name, ?),
+                            last_seen_at = now(),
+                            updated_at = now()
+                        where tenant_id = ? and id = ?
+                        """,
+                        envelope.drugName(),
+                        envelope.drugForm(),
+                        envelope.manufacturerName(),
+                        envelope.tenantId(),
+                        existing.getFirst()
+                );
+                return existing.getFirst();
+            }
+        }
+
+        return jdbc.queryForObject(
+                """
+                insert into app.drug (
+                    tenant_id, source_system, ndc, drug_name, form, manufacturer_name
+                )
+                values (?, ?, ?, ?, ?, ?)
+                returning id
+                """,
+                Long.class,
+                envelope.tenantId(),
+                envelope.sourceSystem(),
+                normalizedNdc,
+                envelope.drugName(),
+                envelope.drugForm(),
+                envelope.manufacturerName()
+        );
+    }
+
+    private ZoneId resolvePharmacyZone(long tenantId, long pharmacyId) {
+        List<String> zones = jdbc.queryForList(
+                "select time_zone from app.pharmacy where tenant_id = ? and id = ?",
+                String.class,
+                tenantId,
+                pharmacyId
+        );
+        if (zones.isEmpty() || zones.getFirst() == null || zones.getFirst().isBlank()) {
+            return ZoneOffset.UTC;
+        }
+        try {
+            return ZoneId.of(zones.getFirst().strip());
+        } catch (Exception invalidZone) {
+            return ZoneOffset.UTC;
+        }
+    }
+
+    private static String normalizeElevenDigitNdc(String rawNdc) {
+        if (rawNdc == null || rawNdc.isBlank()) {
+            return null;
+        }
+        String digitsOnly = rawNdc.replaceAll("[^0-9]", "");
+        return digitsOnly.length() == 11 ? digitsOnly : null;
+    }
+
+    private static Instant firstNonNull(Instant... instants) {
+        for (Instant instant : instants) {
+            if (instant != null) {
+                return instant;
+            }
+        }
+        return Instant.now();
+    }
+
+    private static OffsetDateTime toOffsetUtc(Instant instant) {
+        return instant == null ? null : instant.atOffset(ZoneOffset.UTC);
+    }
+}
