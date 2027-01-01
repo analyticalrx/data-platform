@@ -174,3 +174,20 @@ and may expire. The issue links and commit IDs carry the work history.
     2. Failed message (unknown `integrationKey`) rolls back and is NOT deleted from SQS so visibility retry/DLQ handles it.
     3. Direct intake fallback (un-archived `PatientCreated` message) archives into `restricted.raw_payload_archive`, resolves `app.patient.id`, writes `app.ingestion_event`, and deletes the SQS message.
   - `V2CoreSchemaRlsVerificationTest` (4/4), `PatientIdentityAndRefillReconciliationIntegrationTest` (7/7), plus 22 unit tests.
+
+---
+
+## Live AWS Dev Deployment, ECS Fargate Spot & V2 Dashboard Wiring (January 1, 2027)
+
+### Deployed AWS Dev Stack (`us-east-1`)
+- **Lambdas**: Deployed `primeRx-webhook-receiver` (`fix/guide-validation-auth-and-safe-logs`) and `primeRx-webhook-processor` (`fix/guide-routing-and-phi-minimization`, `DB_SCHEMA=restricted`).
+- **ECS Fargate Spot (`data-platform-dev`)**: Built `linux/arm64` OCI image via `jib-maven-plugin`, pushed to ECR `209556026827.dkr.ecr.us-east-1.amazonaws.com/analyticalrx/data-platform-dev:latest`, and deployed on ECS cluster `analyticalrx-dev` (`0.25 vCPU`, `1024 MiB`, `ARM64`, `FARGATE_SPOT`, no ALB/NAT — ~$3–$4/mo).
+- **Dedicated DB Role Separation**: Created password-authenticated `analyticalrx_ingestion_password_rw` (`arx_ingestion_rw`, `NOBYPASSRLS`) in Secrets Manager for `IngestionDataSourceConfiguration`, keeping the user-facing REST API pool isolated on `analyticalrx_data_platform_password_rw` (`arx_api_rw`).
+- **Private SQS VPC Endpoint**: Authorized `sg-00ac2d0fbdfc67f21` (Fargate) on `vpce-01e1ffa9c5841c93f` (`sg-0e4743adda6d76cce:443`) and RDS (`sg-0baa533faee336e7b:5432`).
+- **V2 Dashboard APIs & UI Wiring**: Migrated `PharmacyRepository`, `DashboardRepository`, `RefillsDueDashboardRepository`, and `RefillReconciliationService` to V2 `app.*` via `TenantRlsContext`; added `app.payer`/`app.event_payment` writes, `/api/v1/dashboards/{pharmacist,finance,top-drugs}`, and additive columns (`reported_due_date`, `verified_fill_reference_token`) on `tenant_analyticalrx_dev.stg_primerx_refills_due` (550 rows intact). Wired `analyticalrx-ui` (`feature/v2-dashboards-wiring`) via `/api/dashboards/[dashboard]`.
+
+### End-to-End Verification Results
+- **Unit & isolated PostgreSQL tests (`data-platform`)**: **37/37 passing** (including `V2DashboardApiIntegrationTest` under `arx_api_rw` + `FORCE ROW LEVEL SECURITY`).
+- **Frontend verification (`analyticalrx-ui`)**: `tsc --noEmit` (0 errors), `npm test` (**22/22 passing**), `next build` (clean).
+- **100% Cloud-Only Live AWS E2E**: Sent `RxBilled` (with `RxPayRecords`) + `RxPickedUp` to live API Gateway (`POST /webhook/{sourceId}`) with zero local backend running; ECS Fargate Spot consumed both from `PrimeRx-Processed-Events` automatically, populating all 13 V2 tables (`app.patient=1`, `app.payer=1`, `app.event_payment=1`, `app.prescription_fill=1` with `picked_up_flag=true`, `0` review conflicts, `0` messages remaining on SQS).
+- **Live Next.js -> Spring Boot -> Dev RDS V2 check**: Verified `HTTP 200 OK` on `/api/dashboards/owner`, `/api/dashboards/finance`, `/api/dashboards/top-drugs`, and `/api/dashboards/refills-due` returning real V2 KPIs (`totalRxCount=8`, `totalRevenue=$930.65`, `topDrugs=6`, `topPayers=1`).
