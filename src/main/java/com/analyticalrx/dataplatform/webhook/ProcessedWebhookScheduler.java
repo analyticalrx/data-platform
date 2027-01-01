@@ -55,7 +55,8 @@ final class ProcessedWebhookScheduler {
                     .build());
             messages = response.messages();
         } catch (RuntimeException failure) {
-            log.warn("Could not poll processed webhook queue ({})", failure.getClass().getSimpleName());
+            log.warn("Could not poll processed webhook queue ({}: {})",
+                    failure.getClass().getSimpleName(), failure.getMessage());
             return;
         }
 
