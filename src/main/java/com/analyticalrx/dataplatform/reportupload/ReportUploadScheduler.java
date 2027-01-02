@@ -26,24 +26,25 @@ final class ReportUploadScheduler {
     private final Map<String, ReportUploadWorkflow> workflowsByReportType = new HashMap<>();
 
     ReportUploadScheduler(UploadReceiptQueueRepository receipts, TransactionTemplate transaction, S3Client s3,
-                          String bucket, List<ReportUploadWorkflow> workflows) {
+                          String bucket, List<ReportUploadWorkflow> registeredWorkflows) {
         this.receipts = receipts;
         this.transaction = transaction;
         this.s3 = s3;
         this.bucket = bucket;
 
-        if (workflows.isEmpty()) {
+        if (registeredWorkflows.isEmpty()) {
             throw new IllegalStateException("Report upload processing requires at least one workflow");
         }
 
-        for (ReportUploadWorkflow workflow : workflows) {
+        for (ReportUploadWorkflow workflow : registeredWorkflows) {
             String reportType = workflow.reportType();
             if (reportType == null || reportType.isBlank()) {
                 throw new IllegalStateException("Report upload workflow must declare a report type");
             }
-            if (workflowsByReportType.putIfAbsent(reportType, workflow) != null) {
+            if (workflowsByReportType.containsKey(reportType)) {
                 throw new IllegalStateException("Multiple report upload workflows registered for " + reportType);
             }
+            workflowsByReportType.put(reportType, workflow);
         }
     }
 

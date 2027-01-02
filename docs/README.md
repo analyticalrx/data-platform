@@ -10,6 +10,8 @@ Shared setup and cross-service knowledge are cataloged in the
 | --- | --- |
 | Install, configure, start, or troubleshoot the backend | [Backend README](../README.md) |
 | Integrate with currently implemented APIs | [Implemented UI API contract](ui-api-contract.md) |
+| Resume architecture decisions and see implementation status | [Architecture decision log](architecture-decisions.md) |
+| Understand patient identity, refill reconciliation, and dashboards | [Patient identity & dashboard architecture](patient-identity-and-dashboard-architecture.md) |
 | Understand the applied ID conversion | [Bigint ID migration](../database/bigint-id-migration-plan.md) |
 | Inspect service-specific migrations | [Manual migrations](../database/manual-migrations/) |
 

@@ -30,16 +30,17 @@ class ReportUploadConfiguration {
         return scheduler;
     }
 
+    // Spring fills registeredWorkflows with the beans that implement ReportUploadWorkflow.
     @Bean
     ReportUploadScheduler reportUploadScheduler(JdbcTemplate jdbc, TransactionTemplate transaction,
                                                 @Qualifier("reportUploadS3Client") S3Client s3,
                                                 @Value("${app.report-uploads.bucket}") String bucket,
-                                                List<ReportUploadWorkflow> workflows) {
+                                                List<ReportUploadWorkflow> registeredWorkflows) {
         if (bucket.isBlank()) {
             throw new IllegalArgumentException("Configure the S3 bucket for report uploads");
         }
 
         UploadReceiptQueueRepository receipts = new UploadReceiptQueueRepository(jdbc);
-        return new ReportUploadScheduler(receipts, transaction, s3, bucket, workflows);
+        return new ReportUploadScheduler(receipts, transaction, s3, bucket, registeredWorkflows);
     }
 }
