@@ -189,7 +189,7 @@ public class V2CanonicalWebhookWriter {
 
         Long fillId = null;
         if (envelope.prescriptionReferenceToken() != null && envelope.fillReferenceToken() != null) {
-            fillId = upsertPrescriptionFill(envelope, drugId, pharmacyEventId, effectiveEventTimestamp, reversalFlag);
+            fillId = upsertPrescriptionFill(envelope, drugId, pharmacyEventId, effectiveEventTimestamp, reversalFlag, payments);
         }
 
         return new CanonicalWriteResult(resolvedIngestionId, pharmacyEventId, fillId, false);
@@ -288,10 +288,35 @@ public class V2CanonicalWebhookWriter {
             Long drugId,
             Long pharmacyEventId,
             Instant effectiveEventTimestamp,
-            boolean reversalFlag
+            boolean reversalFlag,
+            List<PaymentObservation> payments
     ) {
         boolean pickedUp = Boolean.TRUE.equals(envelope.pickedUpFlag())
                 || "fulfillment_picked_up".equals(envelope.canonicalEventType());
+
+        BigDecimal insurancePaid = null;
+        BigDecimal patientCopay = null;
+        if (payments != null && !payments.isEmpty()) {
+            BigDecimal insSum = BigDecimal.ZERO;
+            BigDecimal copaySum = BigDecimal.ZERO;
+            boolean hasIns = false;
+            boolean hasCopay = false;
+            for (PaymentObservation p : payments) {
+                if ("insurance".equals(p.paymentType()) && p.paidAmount() != null) {
+                    insSum = insSum.add(p.paidAmount());
+                    hasIns = true;
+                }
+                BigDecimal copay = p.copayPaidAmount() != null
+                        ? p.copayPaidAmount()
+                        : p.patientResponsibilityAmount();
+                if (copay != null) {
+                    copaySum = copaySum.add(copay);
+                    hasCopay = true;
+                }
+            }
+            if (hasIns) insurancePaid = insSum;
+            if (hasCopay) patientCopay = copaySum;
+        }
 
         return jdbc.queryForObject(
                 """
@@ -301,27 +326,59 @@ public class V2CanonicalWebhookWriter {
                     latest_pharmacy_event_id, latest_canonical_event_type,
                     date_ordered, date_filled, date_picked_up,
                     picked_up_flag, reversed_flag,
-                    days_supply, quantity_dispensed, net_total_amount, last_event_at
+                    days_supply, quantity_dispensed,
+                    net_total_amount, net_insurance_paid_amount, net_patient_copay_amount,
+                    last_event_at
                 )
-                values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 on conflict (tenant_id, pharmacy_id, fill_reference_token)
                 do update set
                     patient_id = coalesce(app.prescription_fill.patient_id, excluded.patient_id),
                     drug_id = coalesce(excluded.drug_id, app.prescription_fill.drug_id),
-                    latest_pharmacy_event_id = excluded.latest_pharmacy_event_id,
-                    latest_canonical_event_type = excluded.latest_canonical_event_type,
+                    latest_pharmacy_event_id = case
+                        when excluded.last_event_at >= coalesce(app.prescription_fill.last_event_at, excluded.last_event_at)
+                        then excluded.latest_pharmacy_event_id
+                        else app.prescription_fill.latest_pharmacy_event_id
+                    end,
+                    latest_canonical_event_type = case
+                        when excluded.last_event_at >= coalesce(app.prescription_fill.last_event_at, excluded.last_event_at)
+                        then excluded.latest_canonical_event_type
+                        else app.prescription_fill.latest_canonical_event_type
+                    end,
                     date_ordered = coalesce(excluded.date_ordered, app.prescription_fill.date_ordered),
                     date_filled = coalesce(excluded.date_filled, app.prescription_fill.date_filled),
                     date_picked_up = coalesce(excluded.date_picked_up, app.prescription_fill.date_picked_up),
                     picked_up_flag = app.prescription_fill.picked_up_flag or excluded.picked_up_flag,
                     reversed_flag = case
+                        when excluded.last_event_at < coalesce(app.prescription_fill.last_event_at, excluded.last_event_at)
+                            then app.prescription_fill.reversed_flag
                         when excluded.reversed_flag then true
                         when excluded.latest_canonical_event_type = 'claim_billed' then false
                         else app.prescription_fill.reversed_flag
                     end,
                     days_supply = coalesce(excluded.days_supply, app.prescription_fill.days_supply),
                     quantity_dispensed = coalesce(excluded.quantity_dispensed, app.prescription_fill.quantity_dispensed),
-                    net_total_amount = coalesce(excluded.net_total_amount, app.prescription_fill.net_total_amount),
+                    net_total_amount = case
+                        when excluded.net_total_amount is null then app.prescription_fill.net_total_amount
+                        when app.prescription_fill.net_total_amount is null then excluded.net_total_amount
+                        when excluded.last_event_at >= coalesce(app.prescription_fill.last_event_at, excluded.last_event_at)
+                            then excluded.net_total_amount
+                        else app.prescription_fill.net_total_amount
+                    end,
+                    net_insurance_paid_amount = case
+                        when excluded.net_insurance_paid_amount is null then app.prescription_fill.net_insurance_paid_amount
+                        when app.prescription_fill.net_insurance_paid_amount is null then excluded.net_insurance_paid_amount
+                        when excluded.last_event_at >= coalesce(app.prescription_fill.last_event_at, excluded.last_event_at)
+                            then excluded.net_insurance_paid_amount
+                        else app.prescription_fill.net_insurance_paid_amount
+                    end,
+                    net_patient_copay_amount = case
+                        when excluded.net_patient_copay_amount is null then app.prescription_fill.net_patient_copay_amount
+                        when app.prescription_fill.net_patient_copay_amount is null then excluded.net_patient_copay_amount
+                        when excluded.last_event_at >= coalesce(app.prescription_fill.last_event_at, excluded.last_event_at)
+                            then excluded.net_patient_copay_amount
+                        else app.prescription_fill.net_patient_copay_amount
+                    end,
                     last_event_at = greatest(coalesce(app.prescription_fill.last_event_at, excluded.last_event_at), excluded.last_event_at),
                     updated_at = now()
                 returning id
@@ -344,6 +401,8 @@ public class V2CanonicalWebhookWriter {
                 envelope.daysSupply(),
                 envelope.quantityDispensed(),
                 envelope.totalAmount(),
+                insurancePaid,
+                patientCopay,
                 toOffsetUtc(effectiveEventTimestamp)
         );
     }

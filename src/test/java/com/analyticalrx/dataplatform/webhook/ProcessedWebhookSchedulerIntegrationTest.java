@@ -269,16 +269,33 @@ class ProcessedWebhookSchedulerIntegrationTest {
         assertEquals("rh-billed-1", deleteCaptor.getValue().receiptHandle());
 
         // Verify V2 canonical + restricted tables under RLS.
-        Long patientId = ingestionTx.execute(status -> {
+        String fillToken = ingestionTx.execute(status -> {
             setTenant();
             assertEquals(patientsBefore + 1, ingestionJdbc.queryForObject("select count(*) from app.patient", Integer.class));
             assertEquals(1, ingestionJdbc.queryForObject("select count(*) from restricted.source_rx_reference where rx_no = '700101'", Integer.class));
+            String token = ingestionJdbc.queryForObject(
+                    "select fill_reference_token from restricted.source_rx_reference where rx_no = '700101'",
+                    String.class);
+            assertNotNull(token);
             assertEquals(1, ingestionJdbc.queryForObject("select count(*) from app.ingestion_event where source_event_id = 'msg-billed-001'", Integer.class));
-            assertEquals(1, ingestionJdbc.queryForObject("select count(*) from app.pharmacy_event where canonical_event_type = 'claim_billed'", Integer.class));
+            assertEquals(1, ingestionJdbc.queryForObject(
+                    "select count(*) from app.pharmacy_event where fill_reference_token = ? and canonical_event_type = 'claim_billed'",
+                    Integer.class, token));
             assertEquals(1, ingestionJdbc.queryForObject("select count(*) from app.payer where payer_bin = '610014'", Integer.class));
-            assertEquals(1, ingestionJdbc.queryForObject("select count(*) from app.event_payment where payment_type = 'insurance' and paid_amount = 32.50", Integer.class));
-            assertEquals(1, ingestionJdbc.queryForObject("select count(*) from app.prescription_fill where picked_up_flag = false", Integer.class));
-            return ingestionJdbc.queryForObject("select patient_id from app.prescription_fill limit 1", Long.class);
+            assertEquals(1, ingestionJdbc.queryForObject(
+                    "select count(*) from app.event_payment where pharmacy_event_id in (select id from app.pharmacy_event where fill_reference_token = ?) and payment_type = 'insurance' and paid_amount = 32.50",
+                    Integer.class, token));
+            assertEquals(1, ingestionJdbc.queryForObject(
+                    "select count(*) from app.prescription_fill where fill_reference_token = ? and picked_up_flag = false",
+                    Integer.class, token));
+            return token;
+        });
+        assertNotNull(fillToken);
+        Long patientId = ingestionTx.execute(status -> {
+            setTenant();
+            return ingestionJdbc.queryForObject(
+                    "select patient_id from app.prescription_fill where fill_reference_token = ?",
+                    Long.class, fillToken);
         });
         assertNotNull(patientId);
 
@@ -288,7 +305,9 @@ class ProcessedWebhookSchedulerIntegrationTest {
         ingestionTx.executeWithoutResult(status -> {
             setTenant();
             assertEquals(1, ingestionJdbc.queryForObject("select count(*) from app.ingestion_event where source_event_id = 'msg-billed-001'", Integer.class));
-            assertEquals(1, ingestionJdbc.queryForObject("select count(*) from app.prescription_fill", Integer.class));
+            assertEquals(1, ingestionJdbc.queryForObject(
+                    "select count(*) from app.prescription_fill where fill_reference_token = ?",
+                    Integer.class, fillToken));
         });
 
         // Now deliver RxPickedUp for the same patient + RxNo + RefillNo -> same patient_id, updates prescription_fill.
@@ -343,17 +362,19 @@ class ProcessedWebhookSchedulerIntegrationTest {
         ingestionTx.executeWithoutResult(status -> {
             setTenant();
             assertEquals(patientsBefore + 1, ingestionJdbc.queryForObject("select count(*) from app.patient", Integer.class));
-            assertEquals(1, ingestionJdbc.queryForObject("select count(*) from app.prescription_fill", Integer.class));
+            assertEquals(1, ingestionJdbc.queryForObject(
+                    "select count(*) from app.prescription_fill where fill_reference_token = ?",
+                    Integer.class, fillToken));
             Boolean pickedUp = ingestionJdbc.queryForObject(
-                    "select picked_up_flag from app.prescription_fill where patient_id = ?",
+                    "select picked_up_flag from app.prescription_fill where fill_reference_token = ?",
                     Boolean.class,
-                    patientId
+                    fillToken
             );
             assertTrue(Boolean.TRUE.equals(pickedUp));
             String latestEvent = ingestionJdbc.queryForObject(
-                    "select latest_canonical_event_type from app.prescription_fill where patient_id = ?",
+                    "select latest_canonical_event_type from app.prescription_fill where fill_reference_token = ?",
                     String.class,
-                    patientId
+                    fillToken
             );
             assertEquals("fulfillment_picked_up", latestEvent);
         });
@@ -432,6 +453,115 @@ class ProcessedWebhookSchedulerIntegrationTest {
             assertEquals(1, ingestionJdbc.queryForObject(
                     "select count(*) from app.ingestion_event where source_event_id = 'msg-direct-patient-003' and patient_id is not null",
                     Integer.class));
+        });
+    }
+
+    @Test
+    void outOfOrderBilledAfterPickupAndReversalRebillPreserveAccurateFillStateAndNetPayments() {
+        // 1. Out-of-order: RxPickedUp (14:00) arrives BEFORE earlier RxBilled (09:30)
+        String pickupFirst = """
+                {
+                  "meta": { "source": "PrimeRx", "integrationKey": "pilot-store-alpha", "messageId": "ooo-pickup-1", "receivedAt": "2026-12-31T19:00:00Z" },
+                  "payload": {
+                    "Event": "RxPickedUp", "RxNo": 700901, "RefillNo": 0,
+                    "PickedUp": "Y", "DatePicked": "12/31/2026", "TimePicked": "02:00:00 PM",
+                    "Pharmacy": { "NPINo": "1336916493", "NABP": "5840942" },
+                    "Patient": { "PatientNo": "OOO-101" }
+                  }
+                }
+                """;
+        String lateBilled = """
+                {
+                  "meta": { "source": "PrimeRx", "integrationKey": "pilot-store-alpha", "messageId": "ooo-billed-2", "receivedAt": "2026-12-31T14:30:00Z" },
+                  "payload": {
+                    "Event": "RxBilled", "RxNo": 700901, "RefillNo": 0,
+                    "DateOrdered": "12/31/2026 09:00:00 AM", "DateFilled": "12/31/2026 09:30:00 AM",
+                    "PickedUp": "N", "DaysSupply": 30, "QtyDispensed": 30, "TotalRxAmount": 100.00,
+                    "RxPayRecords": [
+                      { "InsuranceName": "OOO Plan", "BIN": "610055", "PCN": "OOO", "BilledAmount": 100.00, "PaidAmount": 80.00, "CopayPaid": 20.00, "Status": "PAID" }
+                    ],
+                    "Pharmacy": { "NPINo": "1336916493", "NABP": "5840942" },
+                    "Patient": { "PatientNo": "OOO-101" },
+                    "Drug": { "NDC": "00093-7180-01", "DrugName": "Atorvastatin 20mg" }
+                  }
+                }
+                """;
+
+        ingestionTx.executeWithoutResult(s -> messageProcessor.processSqsMessage("sqs-ooo-1", pickupFirst));
+        ingestionTx.executeWithoutResult(s -> messageProcessor.processSqsMessage("sqs-ooo-2", lateBilled));
+
+        ingestionTx.executeWithoutResult(s -> {
+            setTenant();
+            var fill = ingestionJdbc.queryForMap("""
+                    select f.latest_canonical_event_type, f.picked_up_flag, f.reversed_flag,
+                           f.net_total_amount, f.net_insurance_paid_amount, f.net_patient_copay_amount
+                    from app.prescription_fill f
+                    join restricted.source_rx_reference r
+                      on r.tenant_id = f.tenant_id and r.fill_reference_token = f.fill_reference_token
+                    where r.rx_no = '700901'
+                    """);
+            // Late RxBilled must NOT regress latest_canonical_event_type or picked_up_flag,
+            // while still backfilling net amounts that were null!
+            assertEquals("fulfillment_picked_up", fill.get("latest_canonical_event_type"));
+            assertEquals(Boolean.TRUE, fill.get("picked_up_flag"));
+            assertEquals(Boolean.FALSE, fill.get("reversed_flag"));
+            assertEquals(0, new java.math.BigDecimal("100.00").compareTo((java.math.BigDecimal) fill.get("net_total_amount")));
+            assertEquals(0, new java.math.BigDecimal("80.00").compareTo((java.math.BigDecimal) fill.get("net_insurance_paid_amount")));
+            assertEquals(0, new java.math.BigDecimal("20.00").compareTo((java.math.BigDecimal) fill.get("net_patient_copay_amount")));
+        });
+
+        // 2. Claim reversal followed by a later re-bill updates reversed_flag and replaces net payment amounts
+        String reversal = """
+                {
+                  "meta": { "source": "PrimeRx", "integrationKey": "pilot-store-alpha", "messageId": "ooo-rev-3", "receivedAt": "2026-12-31T20:00:00Z" },
+                  "payload": {
+                    "Event": "RxReversed", "RxNo": 700901, "RefillNo": 0,
+                    "Pharmacy": { "NPINo": "1336916493", "NABP": "5840942" },
+                    "Patient": { "PatientNo": "OOO-101" }
+                  }
+                }
+                """;
+        ingestionTx.executeWithoutResult(s -> messageProcessor.processSqsMessage("sqs-ooo-3", reversal));
+        ingestionTx.executeWithoutResult(s -> {
+            setTenant();
+            Boolean reversed = ingestionJdbc.queryForObject("""
+                    select f.reversed_flag from app.prescription_fill f
+                    join restricted.source_rx_reference r
+                      on r.tenant_id = f.tenant_id and r.fill_reference_token = f.fill_reference_token
+                    where r.rx_no = '700901'
+                    """, Boolean.class);
+            assertEquals(Boolean.TRUE, reversed);
+        });
+
+        String rebill = """
+                {
+                  "meta": { "source": "PrimeRx", "integrationKey": "pilot-store-alpha", "messageId": "ooo-rebill-4", "receivedAt": "2026-12-31T21:00:00Z" },
+                  "payload": {
+                    "Event": "RxBilled", "RxNo": 700901, "RefillNo": 0,
+                    "DateFilled": "12/31/2026 04:00:00 PM",
+                    "TotalRxAmount": 90.00,
+                    "RxPayRecords": [
+                      { "InsuranceName": "OOO Plan", "BIN": "610055", "PCN": "OOO", "BilledAmount": 90.00, "PaidAmount": 75.00, "CopayPaid": 15.00, "Status": "PAID" }
+                    ],
+                    "Pharmacy": { "NPINo": "1336916493", "NABP": "5840942" },
+                    "Patient": { "PatientNo": "OOO-101" }
+                  }
+                }
+                """;
+        ingestionTx.executeWithoutResult(s -> messageProcessor.processSqsMessage("sqs-ooo-4", rebill));
+        ingestionTx.executeWithoutResult(s -> {
+            setTenant();
+            var fill = ingestionJdbc.queryForMap("""
+                    select f.reversed_flag, f.net_total_amount, f.net_insurance_paid_amount, f.net_patient_copay_amount
+                    from app.prescription_fill f
+                    join restricted.source_rx_reference r
+                      on r.tenant_id = f.tenant_id and r.fill_reference_token = f.fill_reference_token
+                    where r.rx_no = '700901'
+                    """);
+            assertEquals(Boolean.FALSE, fill.get("reversed_flag"));
+            assertEquals(0, new java.math.BigDecimal("90.00").compareTo((java.math.BigDecimal) fill.get("net_total_amount")));
+            assertEquals(0, new java.math.BigDecimal("75.00").compareTo((java.math.BigDecimal) fill.get("net_insurance_paid_amount")));
+            assertEquals(0, new java.math.BigDecimal("15.00").compareTo((java.math.BigDecimal) fill.get("net_patient_copay_amount")));
         });
     }
 
