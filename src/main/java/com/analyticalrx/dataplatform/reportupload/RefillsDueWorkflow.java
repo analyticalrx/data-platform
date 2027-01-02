@@ -11,6 +11,8 @@ import com.analyticalrx.dataplatform.identity.SourceIntegrationConfig;
 import com.analyticalrx.dataplatform.identity.SourceIntegrationConfigRepository;
 import com.analyticalrx.dataplatform.identity.SourceRxReferenceResolver;
 import com.analyticalrx.dataplatform.identity.SourceRxReferenceResolver.RxFillResolutionResult;
+import com.analyticalrx.dataplatform.webhook.V2PatientIdentityService;
+import com.analyticalrx.dataplatform.webhook.V2SourceRxReferenceService;
 import org.apache.commons.csv.CSVException;
 import org.apache.commons.csv.CSVFormat;
 import org.apache.commons.csv.CSVParser;
@@ -19,6 +21,8 @@ import org.apache.commons.csv.DuplicateHeaderMode;
 import org.apache.commons.io.input.BOMInputStream;
 import org.apache.commons.io.input.CloseShieldInputStream;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Propagation;
@@ -77,12 +81,14 @@ public class RefillsDueWorkflow implements ReportUploadWorkflow {
     private final SourceIntegrationConfigRepository integrationConfigs;
     private final PatientIdentityResolver patientResolver;
     private final SourceRxReferenceResolver sourceRxResolver;
+    private final V2PatientIdentityService v2PatientService;
+    private final V2SourceRxReferenceService v2SourceRxService;
+    private final boolean v2Enabled;
 
     public RefillsDueWorkflow(JdbcTemplate jdbc, TenantSchemaResolver tenantSchemas) {
-        this(jdbc, tenantSchemas, null, null, null);
+        this(jdbc, tenantSchemas, null, null, null, null, null, false);
     }
 
-    @Autowired
     public RefillsDueWorkflow(
             JdbcTemplate jdbc,
             TenantSchemaResolver tenantSchemas,
@@ -90,11 +96,28 @@ public class RefillsDueWorkflow implements ReportUploadWorkflow {
             PatientIdentityResolver patientResolver,
             SourceRxReferenceResolver sourceRxResolver
     ) {
+        this(jdbc, tenantSchemas, integrationConfigs, patientResolver, sourceRxResolver, null, null, false);
+    }
+
+    @Autowired
+    public RefillsDueWorkflow(
+            @Qualifier("ingestionJdbcTemplate") JdbcTemplate jdbc,
+            TenantSchemaResolver tenantSchemas,
+            SourceIntegrationConfigRepository integrationConfigs,
+            PatientIdentityResolver patientResolver,
+            SourceRxReferenceResolver sourceRxResolver,
+            V2PatientIdentityService v2PatientService,
+            V2SourceRxReferenceService v2SourceRxService,
+            @Value("${app.schema.v2-enabled:true}") boolean v2Enabled
+    ) {
         this.jdbc = jdbc;
         this.tenantSchemas = tenantSchemas;
         this.integrationConfigs = integrationConfigs;
         this.patientResolver = patientResolver;
         this.sourceRxResolver = sourceRxResolver;
+        this.v2PatientService = v2PatientService;
+        this.v2SourceRxService = v2SourceRxService;
+        this.v2Enabled = v2Enabled;
     }
 
     @Override
@@ -112,12 +135,23 @@ public class RefillsDueWorkflow implements ReportUploadWorkflow {
             return new ReportUploadResult.Rejected(invalid.code);
         }
 
-        String schema = tenantSchemas.findActiveSchemaName(receipt.tenantId());
-        if (integrationConfigs == null || patientResolver == null || sourceRxResolver == null) {
-            return insertLegacyStagingRows(schema, receipt, parsedReport.rows());
+        String stagingSchema = tenantSchemas.findActiveSchemaName(receipt.tenantId());
+        boolean useV2 = v2Enabled && v2PatientService != null && v2SourceRxService != null;
+
+        if (integrationConfigs == null || (!useV2 && (patientResolver == null || sourceRxResolver == null))) {
+            return insertLegacyStagingRows(stagingSchema, receipt, parsedReport.rows());
         }
 
-        PharmacyRecord pharmacy = loadActivePharmacy(schema, receipt.tenantId(), receipt.pharmacyKey());
+        if (useV2) {
+            jdbc.queryForObject(
+                    "select set_config('app.tenant_id', ?, true)",
+                    String.class,
+                    Long.toString(receipt.tenantId())
+            );
+        }
+
+        String pharmacySchema = useV2 ? "app" : stagingSchema;
+        PharmacyRecord pharmacy = loadActivePharmacy(pharmacySchema, receipt.tenantId(), receipt.pharmacyKey());
         if (pharmacy == null) {
             return new ReportUploadResult.Rejected(ReportUploadResult.ErrorCode.INVALID_REPORT_DATA);
         }
@@ -140,7 +174,7 @@ public class RefillsDueWorkflow implements ReportUploadWorkflow {
                     patient_id, patient_resolution_status, fill_reconciliation_status
                 )
                 values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """.formatted(schema);
+                """.formatted(stagingSchema);
 
         for (RefillRow row : parsedReport.rows()) {
             IdentityProvenance provenance = IdentityProvenance.forReportRow(
@@ -150,14 +184,21 @@ public class RefillsDueWorkflow implements ReportUploadWorkflow {
             String patientStatus = "NOT_PROVIDED";
 
             if (parsedReport.hasPatientNoHeader()) {
-                PatientResolutionResult patientResult = patientResolver.resolvePatientNumber(
+                PatientResolutionResult patientResult = useV2
+                        ? v2PatientService.resolvePatientNumber(
                         receipt.tenantId(),
                         SOURCE_SYSTEM_PRIMERX,
                         issuingScope,
                         storeEncrypted,
                         row.patientNumber(),
-                        provenance
-                );
+                        provenance)
+                        : patientResolver.resolvePatientNumber(
+                        receipt.tenantId(),
+                        SOURCE_SYSTEM_PRIMERX,
+                        issuingScope,
+                        storeEncrypted,
+                        row.patientNumber(),
+                        provenance);
                 if (patientResult instanceof PatientResolutionResult.Resolved resolved) {
                     resolvedPatientId = resolved.patientId();
                     patientStatus = "RESOLVED";
@@ -177,17 +218,30 @@ public class RefillsDueWorkflow implements ReportUploadWorkflow {
                 } else {
                     ParsedIdentifier targetRefillNo = SourceRxReferenceResolver.computeReportTargetRefillNumber(
                             cycleMapping, row.refillNumber());
-                    RxFillResolutionResult rxResult = sourceRxResolver.resolveFillReference(
+                    String resolvedSourcePharmacyId = pharmacy.sourcePharmacyId() != null
+                            ? pharmacy.sourcePharmacyId()
+                            : receipt.pharmacyKey();
+                    RxFillResolutionResult rxResult = useV2
+                            ? v2SourceRxService.resolveFillReference(
                             receipt.tenantId(),
                             pharmacy.id(),
-                            pharmacy.sourcePharmacyId() != null ? pharmacy.sourcePharmacyId() : receipt.pharmacyKey(),
+                            resolvedSourcePharmacyId,
                             SOURCE_SYSTEM_PRIMERX,
                             issuingScope,
                             row.rxNumber(),
                             targetRefillNo,
                             resolvedPatientId,
-                            provenance
-                    );
+                            provenance)
+                            : sourceRxResolver.resolveFillReference(
+                            receipt.tenantId(),
+                            pharmacy.id(),
+                            resolvedSourcePharmacyId,
+                            SOURCE_SYSTEM_PRIMERX,
+                            issuingScope,
+                            row.rxNumber(),
+                            targetRefillNo,
+                            resolvedPatientId,
+                            provenance);
                     if (rxResult instanceof RxFillResolutionResult.Linked linked) {
                         verifiedFillToken = linked.fillReferenceToken();
                         fillStatus = "LINKED";

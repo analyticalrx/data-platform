@@ -11,7 +11,10 @@ import java.util.Set;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.dao.DataAccessException;
 import org.springframework.http.HttpStatus;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.stereotype.Service;
@@ -35,6 +38,7 @@ import com.analyticalrx.dataplatform.pharmacy.repository.PharmacyRepository;
 
 @Service
 public class DashboardService {
+    private static final Logger log = LoggerFactory.getLogger(DashboardService.class);
     private static final Set<String> PHARMACIST_PERMISSIONS = Set.of(
             "dashboard.pharmacist.read", "dashboard.technician.read");
     private static final Set<String> FINANCE_PERMISSIONS = Set.of(
@@ -123,9 +127,7 @@ public class DashboardService {
                 : nonNullMap(dashboardRepository.paymentSummaryByStore(user, keys, start, end));
         Map<String, Long> identityReviews = keys.isEmpty() ? Map.of()
                 : nonNullMap(dashboardRepository.openIdentityReviewCountsByStore(user, keys));
-        Map<String, RefillsDueSnapshot> refillsByStore = (keys.isEmpty() || refillsDueRepository == null) ? Map.of()
-                : nonNullList(refillsDueRepository.findSnapshots(user, keys, now)).stream()
-                        .collect(Collectors.toMap(RefillsDueSnapshot::pharmacyKey, Function.identity(), (a, b) -> a));
+        Map<String, RefillsDueSnapshot> refillsByStore = loadRefillsSafely(user, keys, now);
 
         List<DashboardResponse.TrendPoint> trend = keys.isEmpty() ? List.of()
                 : nonNullList(dashboardRepository.eventTrend(user, keys, start, end));
@@ -246,6 +248,24 @@ public class DashboardService {
         return new DashboardResponse(dashboardId, now,
                 new DashboardResponse.Filters(start, end, pharmacyKey), dataStatus,
                 latestBusinessDate, latestImportedAt, totals, stores, trend, topDrugs, topPayers);
+    }
+
+    private Map<String, RefillsDueSnapshot> loadRefillsSafely(
+            PlatformUserDetails user,
+            List<String> keys,
+            Instant now
+    ) {
+        if (keys.isEmpty() || refillsDueRepository == null) {
+            return Map.of();
+        }
+        try {
+            return nonNullList(refillsDueRepository.findSnapshots(user, keys, now)).stream()
+                    .collect(Collectors.toMap(RefillsDueSnapshot::pharmacyKey, Function.identity(), (a, b) -> a));
+        } catch (DataAccessException failure) {
+            log.warn("Refills Due snapshot unavailable for tenant {} ({})",
+                    user.tenantId(), failure.getClass().getSimpleName());
+            return Map.of();
+        }
     }
 
     private List<PharmacyResponse> resolveScopedPharmacies(PlatformUserDetails user, String pharmacyKey) {
