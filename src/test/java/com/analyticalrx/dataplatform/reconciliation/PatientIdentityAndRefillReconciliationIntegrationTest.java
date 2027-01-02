@@ -205,6 +205,11 @@ class PatientIdentityAndRefillReconciliationIntegrationTest {
         }
     }
 
+    /**
+     * Proves order-independence of patient identity resolution: whether a PrimeRx webhook arrives
+     * before a Refills Due report or the report arrives before the webhook, both resolve to the
+     * exact same internal patient_id.
+     */
     @Test
     void samePatientResolvesToOneRecordWhetherWebhookOrReportArrivesFirst() throws Exception {
         // Case 1A: Guide-shaped RxBilled webhook first (string Patient.PatientNo), then PatientCreated (root numeric PatientNo), then report.
@@ -265,6 +270,11 @@ class PatientIdentityAndRefillReconciliationIntegrationTest {
         assertEquals(fillTokenFromReportFirst, secondWebhook.minimizedEnvelope().fillReferenceToken());
     }
 
+    /**
+     * Proves concurrency safety, idempotency, and zero-duplicate key rotation: simultaneous threads
+     * submitting webhooks and reports for the same PatientNo create exactly one source mapping,
+     * preserve full provenance for every input, and keep matching after rotating HMAC/AES keys.
+     */
     @Test
     void concurrentAndRepeatedInputsCreateOneSourceMappingPreserveProvenanceAndSurviveKeyRotation() throws Exception {
         int workerCount = 8;
@@ -379,6 +389,10 @@ class PatientIdentityAndRefillReconciliationIntegrationTest {
         assertEquals(1L, auditCount);
     }
 
+    /**
+     * Proves strict isolation across tenants and issuing scopes: the same vendor PatientNo ("130")
+     * in Tenant A, Tenant B, or a different pharmacy issuing scope always creates separate internal patients.
+     */
     @Test
     void identicalPatientNumbersAcrossTenantsAndIssuingScopesStayIndependent() throws Exception {
         // Tenant 1, Pharmacy PHARM-001
@@ -421,6 +435,11 @@ class PatientIdentityAndRefillReconciliationIntegrationTest {
                 """, p1, "a".repeat(64)));
     }
 
+    /**
+     * Proves patient matching and fill matching stay separate: one patient with multiple Rx numbers
+     * or adjacent refill cycles gets distinct fill_reference_tokens, while an unconfirmed pharmacy
+     * (refill_cycle_mapping = UNCONFIRMED) skips automatic fill linking.
+     */
     @Test
     void multiplePrescriptionsAndAdjacentRefillCyclesProduceSeparateMatchesWhileUnconfirmedPharmacySkipsAutoLink() throws Exception {
         // Patient "200404" in PHARM-001 has Rx 8400100 cycles 1 & 2, plus Rx 8400200 cycle 1.
@@ -483,6 +502,11 @@ class PatientIdentityAndRefillReconciliationIntegrationTest {
         assertEquals("UNCONFIRMED_CYCLE_MAPPING", unconfirmedRow.get("fill_reconciliation_status"));
     }
 
+    /**
+     * Proves fail-safe review routing: missing PatientNo, leading-zero differences ("00123" vs "123"),
+     * pharmacy NPI/NABP mismatches, and conflicting patient-Rx mappings all create OPEN review rows
+     * instead of silently guessing or merging records.
+     */
     @Test
     void missingIdsLeadingZeroDifferencesAndConflictingMappingsRouteToReview() throws Exception {
         // 1. Leading-zero preservation when "00456" arrives first, and exact match on second "00456".
@@ -581,6 +605,10 @@ class PatientIdentityAndRefillReconciliationIntegrationTest {
         assertEquals(IdentityReviewReason.PHARMACY_IDENTIFIER_MISMATCH, mismatchedPharmacyOutcome.reason());
     }
 
+    /**
+     * Proves Refills Due reconciliation semantics: a confirmed RxPickedUp removes ONLY its exact
+     * matched fill from the due worklist, whereas RxBilled, RxDelivery, and RxShipped leave it due.
+     */
     @Test
     void confirmedPickupRemovesOnlyMatchedFillWhileBillingDeliveryAndShippingLeaveRefillDue() throws Exception {
         // Use dedicated PHARM-002 (America/New_York) so dashboard counts are isolated to this test's latest upload.
@@ -652,6 +680,10 @@ class PatientIdentityAndRefillReconciliationIntegrationTest {
         assertEquals(List.of(), item3.observedCanonicalEvents());
     }
 
+    /**
+     * Proves security and HIPAA hygiene: unauthorized tenants/pharmacies are denied (403/404),
+     * and raw vendor identifiers (PatientNo, RxNo, RefillNo) never leak into logs or dashboard JSON.
+     */
     @Test
     void unauthorizedTenantAndPharmacyAccessIsDeniedAndIdentifiersStayOutOfLogsAndResponses() throws Exception {
         Logger rootLogger = (Logger) LoggerFactory.getLogger(org.slf4j.Logger.ROOT_LOGGER_NAME);

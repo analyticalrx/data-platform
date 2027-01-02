@@ -32,6 +32,12 @@ public class RefillsDueDashboardRepository {
         this(jdbc, TenantRlsContext.legacyOnly(tenantSchemas));
     }
 
+    /**
+     * Computes today / tomorrow / this-week Refills Due counts per pharmacy in each store's local
+     * time zone using the latest PROCESSED {@code REFILLS_DUE} upload in {@code stg_primerx_refills_due}.
+     * Any report row whose {@code verified_fill_reference_token} already has a confirmed
+     * {@code fulfillment_picked_up} webhook in {@code app.pharmacy_event} is automatically excluded.
+     */
     public List<RefillsDueSnapshot> findSnapshots(PlatformUserDetails user, List<String> pharmacyKeys, Instant openedAt) {
         if (pharmacyKeys.isEmpty()) {
             return List.of();

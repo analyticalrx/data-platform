@@ -48,6 +48,11 @@ public class PatientIdentityReviewService {
         this.pharmacyRepository = pharmacyRepository;
     }
 
+    /**
+     * Lists patient identity review items visible to the caller, filtered by optional status
+     * (OPEN/RESOLVED/DISMISSED/ALL) and pharmacyKey. Enforces RBAC permission, pharmacy scope,
+     * and V2 tenant RLS while never returning raw vendor identifiers or PHI.
+     */
     public List<IdentityReviewItem> listReviews(
             PlatformUserDetails user,
             String statusFilter,
@@ -132,6 +137,10 @@ public class PatientIdentityReviewService {
                 )));
     }
 
+    /**
+     * Marks a single identity review item as RESOLVED or DISMISSED after verifying the caller's
+     * permission and pharmacy access scope (tenant-wide access is required for pharmacy-unscoped rows).
+     */
     public IdentityReviewItem updateStatus(PlatformUserDetails user, long reviewId, String newStatus) {
         permissionGuard.require(user, REVIEW_READ_PERMISSION);
         String targetStatus = newStatus == null ? "" : newStatus.strip().toUpperCase(Locale.ROOT);
@@ -205,6 +214,7 @@ public class PatientIdentityReviewService {
         });
     }
 
+    /** Validates and normalizes the optional status query parameter, returning null for ALL/blank. */
     private static String normalizeFilterStatus(String statusFilter) {
         if (statusFilter == null || statusFilter.isBlank() || "ALL".equalsIgnoreCase(statusFilter.strip())) {
             return null;

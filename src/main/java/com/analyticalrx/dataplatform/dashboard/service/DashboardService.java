@@ -66,6 +66,10 @@ public class DashboardService {
         this(dashboardRepository, pharmacyRepository, permissionGuard, null);
     }
 
+    /**
+     * Builds the Owner dashboard (all accessible pharmacies, includes both Top Drugs and Top Payers).
+     * Requires {@code dashboard.owner.read}.
+     */
     @Transactional(readOnly = true)
     public DashboardResponse owner(PlatformUserDetails user, LocalDate startDate, LocalDate endDate,
                                    String pharmacyKey) {
@@ -73,6 +77,10 @@ public class DashboardService {
         return build("owner", user, startDate, endDate, pharmacyKey, true, true);
     }
 
+    /**
+     * Builds the Store Manager operational dashboard (includes Top Drugs, excludes Payer breakdown).
+     * Requires {@code dashboard.store_manager.read}.
+     */
     @Transactional(readOnly = true)
     public DashboardResponse storeManager(PlatformUserDetails user, LocalDate startDate, LocalDate endDate,
                                           String pharmacyKey) {
@@ -80,6 +88,10 @@ public class DashboardService {
         return build("store-manager", user, startDate, endDate, pharmacyKey, true, false);
     }
 
+    /**
+     * Builds the Pharmacist / Technician workflow dashboard (fills, pickup status, refills due, Top Drugs).
+     * Requires {@code dashboard.pharmacist.read} or {@code dashboard.technician.read}.
+     */
     @Transactional(readOnly = true)
     public DashboardResponse pharmacist(PlatformUserDetails user, LocalDate startDate, LocalDate endDate,
                                         String pharmacyKey) {
@@ -87,6 +99,10 @@ public class DashboardService {
         return build("pharmacist", user, startDate, endDate, pharmacyKey, true, false);
     }
 
+    /**
+     * Builds the Finance / Bookkeeper revenue dashboard (gross revenue, insurance paid, copay, Top Payers).
+     * Requires {@code dashboard.bookkeeper.read} or {@code dashboard.owner.read}.
+     */
     @Transactional(readOnly = true)
     public DashboardResponse finance(PlatformUserDetails user, LocalDate startDate, LocalDate endDate,
                                      String pharmacyKey) {
@@ -94,6 +110,7 @@ public class DashboardService {
         return build("finance", user, startDate, endDate, pharmacyKey, false, true);
     }
 
+    /** Returns the top dispensed drugs (by fill count and revenue) across the caller's scoped pharmacies. */
     @Transactional(readOnly = true)
     public List<TopDrugSummary> topDrugs(PlatformUserDetails user, LocalDate startDate, LocalDate endDate,
                                          String pharmacyKey, int limit) {
@@ -106,6 +123,11 @@ public class DashboardService {
         return dashboardRepository.topDrugs(user, keys, start, end, limit);
     }
 
+    /**
+     * Assembles a role-scoped {@link DashboardResponse} by combining per-store event activity,
+     * prescription fill totals, payer/payment totals, open tasks, identity review counts, and
+     * Refills Due counts. Defaults to a 30-day window ending today (UTC) when dates are omitted.
+     */
     private DashboardResponse build(String dashboardId, PlatformUserDetails user, LocalDate startDate,
                                     LocalDate endDate, String pharmacyKey,
                                     boolean includeTopDrugs, boolean includeTopPayers) {
@@ -250,6 +272,10 @@ public class DashboardService {
                 latestBusinessDate, latestImportedAt, totals, stores, trend, topDrugs, topPayers);
     }
 
+    /**
+     * Loads Refills Due snapshots defensively so an unmigrated or empty staging table degrades
+     * gracefully to null refill counts instead of failing the entire dashboard response.
+     */
     private Map<String, RefillsDueSnapshot> loadRefillsSafely(
             PlatformUserDetails user,
             List<String> keys,
@@ -268,6 +294,7 @@ public class DashboardService {
         }
     }
 
+    /** Resolves all pharmacies the caller can view, optionally narrowing to a single pharmacyKey (404 if absent). */
     private List<PharmacyResponse> resolveScopedPharmacies(PlatformUserDetails user, String pharmacyKey) {
         List<PharmacyResponse> pharmacies = pharmacyRepository.findAccessible(user);
         if (pharmacyKey != null) {
@@ -279,12 +306,14 @@ public class DashboardService {
         return pharmacies;
     }
 
+    /** Enforces a bounded 1..366 day query window to prevent inverted or unbounded dashboard scans. */
     private static void validateDateRange(LocalDate start, LocalDate end) {
         if (start.isAfter(end) || start.isBefore(end.minusDays(365))) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Date range must be 1-366 days");
         }
     }
 
+    /** Throws AccessDeniedException unless the authenticated user holds at least one allowed permission. */
     private static void requireAnyPermission(PlatformUserDetails user, Set<String> allowed, String message) {
         if (user == null || user.permissions().stream().noneMatch(allowed::contains)) {
             throw new AccessDeniedException(message);

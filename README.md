@@ -28,6 +28,83 @@ The progress tracker is a September 3, 2026 snapshot, not a live status board.
 Use the current code, tests, and assigned GitHub issue to understand what is
 implemented and what is active.
 
+## Module Mental Map (How to Read This Codebase)
+
+If you are opening `data-platform` for the first time, think of the service as **two pipelines sharing one V2 PostgreSQL database**:
+
+```text
+  [1] BACKGROUND INGESTION (role: arx_ingestion_rw -> app.* + restricted.*)
+  ─────────────────────────────────────────────────────────────────────────
+  PrimeRx Webhook -> Receiver Lambda -> Intake SQS -> Processor Lambda
+      ├─ archives raw JSON in restricted.raw_payload_archive (under RLS)
+      └─ strips PHI & pushes envelope to Processed SQS
+             │
+             ▼
+  ProcessedWebhookScheduler  ──►  ProcessedWebhookMessageProcessor
+                                      ├─ V2PatientIdentityService     (HMAC lookup -> app.patient.id)
+                                      ├─ V2SourceRxReferenceService   (RxNo+RefillNo -> opaque fill token)
+                                      └─ V2CanonicalWebhookWriter     (app.drug, app.payer, app.event_payment,
+                                                                       app.pharmacy_event, app.prescription_fill)
+
+  Refills Due TSV Upload (S3) ──► ReportUploadScheduler ──► RefillsDueWorkflow
+                                      └─ reuses the SAME V2PatientIdentityService + V2SourceRxReferenceService
+                                         so reports & webhooks join to the exact same patient_id and fill token
+
+  [2] USER-FACING REST APIs (role: arx_api_rw -> app.* ONLY, zero restricted.* access)
+  ─────────────────────────────────────────────────────────────────────────
+  JWT Auth + RBAC + PharmacyAccessGuard ──► TenantRlsContext (SET LOCAL app.tenant_id)
+      ├─ /api/v1/dashboards/{owner,store-manager,pharmacist,finance,top-drugs,refills-due}
+      ├─ /api/v1/identity-reviews   (list & resolve OPEN conflicts — zero raw PHI)
+      ├─ /api/v1/pharmacies, /api/v1/tasks, /api/v1/me
+```
+
+### The 3 Schemas & 2 Database Roles (V2 Model)
+
+| Schema | What lives here | `arx_api_rw` (REST API) | `arx_ingestion_rw` (Workers) |
+| --- | --- | --- | --- |
+| `control_plane` | Non-PHI metadata: `tenant_registry`, `app_user`, RBAC, `upload_receipt`, `source_integration_config` | Read metadata (auth handled separately) | Read `source_integration_config` |
+| `app` | Safe canonical analytics & operations: `pharmacy`, `patient`, `drug`, `payer`, `pharmacy_event`, `event_payment`, `prescription_fill`, `patient_identity_review` | Read/Write under `FORCE ROW LEVEL SECURITY` | Read/Write under `FORCE ROW LEVEL SECURITY` |
+| `restricted` | PHI-sensitive & raw vendor identifiers: `raw_payload_archive`, `patient_source_reference`, `patient_source_provenance`, `source_rx_reference` | **NO ACCESS** | Read/Write under `FORCE ROW LEVEL SECURITY` |
+
+> **Golden rule of V2 RLS:** Every query against `app.*` or `restricted.*` runs inside a transaction that calls `SELECT set_config('app.tenant_id', ?, true)`. If `app.tenant_id` is unset, PostgreSQL fails closed and returns `0` rows.
+
+### Recommended Reading Order
+
+Read the packages in this order to build a complete mental model from the ground up:
+
+1. **Database & RLS Foundations (`config/`)**
+   - `TenantRlsContext.java` — sets transaction-local `app.tenant_id` for every API query and chooses `app` (V2) vs legacy schema.
+   - `IngestionDataSourceConfiguration.java` — isolates background workers on `arx_ingestion_rw` while keeping REST APIs on `arx_api_rw`.
+2. **Patient Identity & Cryptographic Hygiene (`identity/`)**
+   - `SourceIdentifierParser.java` — parses PrimeRx JSON & TSV IDs while preserving exact leading zeros (`"00123"` vs `"123"`).
+   - `PatientIdentifierKeyRing.java` — separates HMAC-SHA256 exact-match lookup tokens from optional AES-256-GCM encrypted retrieval, with versioned key rotation.
+   - `SourceIntegrationConfigRepository.java` — loads trusted tenant/pharmacy/scope config from `control_plane.source_integration_config`.
+   - `PatientIdentityReviewService.java` & `PatientIdentityReviewController.java` — API to list and resolve `OPEN` identity conflicts without exposing raw PHI.
+3. **Real-Time Webhook Ingestion (`webhook/`)**
+   - `ProcessedWebhookScheduler.java` — polls the Processed SQS queue and deletes each message **only after DB commit**.
+   - `ProcessedWebhookMessageProcessor.java` — orchestrates one message end-to-end: loads raw JSON from `restricted.raw_payload_archive`, validates pharmacy NPI/NABP, resolves patient & Rx/fill tokens, extracts payments, and invokes the canonical writer.
+   - `V2PatientIdentityService.java` — transactional, lock-safe patient identity resolver (handles key rotation and routes leading-zero conflicts to review).
+   - `V2SourceRxReferenceService.java` — maps `(RxNo, RefillNo)` to opaque `prescription_reference_token` and `fill_reference_token`.
+   - `V2CanonicalWebhookWriter.java` — idempotent writer to `app.drug`, `app.payer`, `app.event_payment`, `app.pharmacy_event`, and `app.prescription_fill` (guards against out-of-order SQS events and handles reversal → re-bill transitions).
+4. **Report Uploads & Refills Due Unification (`reportupload/`)**
+   - `RefillsDueWorkflow.java` — parses PrimeRx `REFILLS_DUE` TSV exports and resolves rows through the exact same V2 identity & fill services as webhooks.
+5. **Role Dashboards & KPIs (`dashboard/`)**
+   - `DashboardController.java` → `DashboardService.java` → `DashboardRepository.java` & `RefillsDueDashboardRepository.java` — aggregates safe KPIs (Rx volume, pickup status, revenue, insurance paid vs. copay, top drugs, top payers, refills due, open identity reviews).
+6. **Executable Specifications (`src/test/`)**
+   - `V2CoreSchemaRlsVerificationTest.java` — proves RLS fails closed and role isolation holds against a real ephemeral PostgreSQL instance.
+   - `PatientIdentifierKeyRingTest.java` & `SourceIdentifierParserTest.java` — unit tests for HMAC/AES separation, key rotation, and PrimeRx payload parsing.
+   - `ProcessedWebhookSchedulerIntegrationTest.java` — proves SQS commit-before-delete, idempotency, out-of-order events, and reversal/re-bill state.
+   - `V2ReportUnificationAndReviewApiIntegrationTest.java` — proves webhook + Refills Due report join to the same V2 patient/fill and review API resolution.
+   - `V2DashboardApiIntegrationTest.java` — proves live KPI calculations and RBAC/RLS isolation under `arx_api_rw`.
+
+### Running the Full Test Suite
+
+```bash
+./mvnw test -Dtest='!DataplatformApplicationTests'
+```
+
+*(Integration tests spin up a temporary local PostgreSQL instance using `initdb`/`pg_ctl` and clean it up automatically — they never touch AWS Dev RDS.)*
+
 ## UI API contracts
 
 Give the UI engineer [Implemented UI API Contract](docs/ui-api-contract.md) as

@@ -53,11 +53,18 @@ public class V2CanonicalWebhookWriter {
         this.jdbc = jdbc;
     }
 
+    /** Convenience overload for webhook events that carry no payment breakdown rows. */
     @Transactional(propagation = Propagation.REQUIRED)
     public CanonicalWriteResult writeCanonicalEvent(MinimizedWebhookEnvelope envelope) {
         return writeCanonicalEvent(envelope, List.of());
     }
 
+    /**
+     * Idempotently writes one PHI-minimized webhook event across the V2 canonical tables:
+     * {@code app.drug}, {@code app.ingestion_event}, {@code app.pharmacy_event},
+     * {@code app.payer}/{@code app.event_payment}, and {@code app.prescription_fill}.
+     * Duplicate SQS deliveries short-circuit on {@code (tenant_id, source_system, idempotency_key)}.
+     */
     @Transactional(propagation = Propagation.REQUIRED)
     public CanonicalWriteResult writeCanonicalEvent(
             MinimizedWebhookEnvelope envelope,
@@ -195,6 +202,7 @@ public class V2CanonicalWebhookWriter {
         return new CanonicalWriteResult(resolvedIngestionId, pharmacyEventId, fillId, false);
     }
 
+    /** Persists each insurance or cash payment line into app.event_payment (idempotent per event+sequence). */
     private void persistPayments(
             MinimizedWebhookEnvelope envelope,
             long pharmacyEventId,
@@ -234,6 +242,7 @@ public class V2CanonicalWebhookWriter {
         }
     }
 
+    /** Looks up or inserts a normalized insurance payer row in app.payer keyed by (BIN, PCN, name). */
     private Long upsertPayerIfPresent(MinimizedWebhookEnvelope envelope, PaymentObservation payment) {
         if (payment.payerBin() == null && payment.payerPcn() == null && payment.payerName() == null) {
             return null;
@@ -283,6 +292,13 @@ public class V2CanonicalWebhookWriter {
         );
     }
 
+    /**
+     * Maintains the latest per-fill snapshot in {@code app.prescription_fill}.
+     * Guards state transitions with {@code excluded.last_event_at >= app.prescription_fill.last_event_at}
+     * so out-of-order SQS events never regress pickup status, latest event type, or net payment totals,
+     * while still allowing a late billing event to backfill missing dollar amounts and allowing a newer
+     * {@code claim_billed} event to clear {@code reversed_flag} after a claim reversal/re-bill.
+     */
     private Long upsertPrescriptionFill(
             MinimizedWebhookEnvelope envelope,
             Long drugId,
@@ -407,6 +423,7 @@ public class V2CanonicalWebhookWriter {
         );
     }
 
+    /** Upserts a drug catalog row in app.drug keyed by normalized 11-digit NDC when present. */
     private Long upsertDrugIfPresent(MinimizedWebhookEnvelope envelope) {
         String normalizedNdc = normalizeElevenDigitNdc(envelope.drugNdc());
         if (normalizedNdc == null && envelope.drugName() == null) {
@@ -459,6 +476,7 @@ public class V2CanonicalWebhookWriter {
         );
     }
 
+    /** Resolves the pharmacy's configured IANA time zone for computing business_date, defaulting to UTC. */
     private ZoneId resolvePharmacyZone(long tenantId, long pharmacyId) {
         List<String> zones = jdbc.queryForList(
                 "select time_zone from app.pharmacy where tenant_id = ? and id = ?",
@@ -476,6 +494,7 @@ public class V2CanonicalWebhookWriter {
         }
     }
 
+    /** Strips non-digit separators from an NDC string and returns it only if it has exactly 11 digits. */
     private static String normalizeElevenDigitNdc(String rawNdc) {
         if (rawNdc == null || rawNdc.isBlank()) {
             return null;
@@ -484,6 +503,7 @@ public class V2CanonicalWebhookWriter {
         return digitsOnly.length() == 11 ? digitsOnly : null;
     }
 
+    /** Returns the first non-null Instant from the candidates, falling back to Instant.now(). */
     private static Instant firstNonNull(Instant... instants) {
         for (Instant instant : instants) {
             if (instant != null) {
@@ -493,6 +513,7 @@ public class V2CanonicalWebhookWriter {
         return Instant.now();
     }
 
+    /** Converts an Instant to a UTC OffsetDateTime for PostgreSQL timestamptz parameters. */
     private static OffsetDateTime toOffsetUtc(Instant instant) {
         return instant == null ? null : instant.atOffset(ZoneOffset.UTC);
     }

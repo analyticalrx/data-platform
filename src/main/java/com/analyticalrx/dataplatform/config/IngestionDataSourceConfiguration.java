@@ -22,6 +22,11 @@ import javax.sql.DataSource;
 @Configuration(proxyBeanMethods = false)
 public class IngestionDataSourceConfiguration {
 
+    /**
+     * Creates a dedicated HikariCP DataSource for background ingestion workers (arx_ingestion_rw)
+     * when app.ingestion-datasource.* is set; otherwise falls back to the primary DataSource
+     * so local dev and tests work without configuring two database accounts.
+     */
     @Bean(name = "ingestionDataSource", defaultCandidate = false)
     public DataSource ingestionDataSource(
             DataSource primaryDataSource,
@@ -42,6 +47,7 @@ public class IngestionDataSourceConfiguration {
         return new HikariDataSource(config);
     }
 
+    /** JdbcTemplate bound to the ingestion DataSource (access to app.* and restricted.* under RLS). */
     @Bean(name = "ingestionJdbcTemplate", defaultCandidate = false)
     public JdbcTemplate ingestionJdbcTemplate(
             @Qualifier("ingestionDataSource") DataSource ingestionDataSource
@@ -49,6 +55,7 @@ public class IngestionDataSourceConfiguration {
         return new JdbcTemplate(ingestionDataSource);
     }
 
+    /** TransactionTemplate paired with ingestionDataSource so RLS set_config stays local to each job. */
     @Bean(name = "ingestionTransactionTemplate", defaultCandidate = false)
     public TransactionTemplate ingestionTransactionTemplate(
             DataSource primaryDataSource,

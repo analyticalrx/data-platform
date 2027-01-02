@@ -44,6 +44,13 @@ public class V2SourceRxReferenceService {
         this.patientService = patientService;
     }
 
+    /**
+     * Resolves a vendor (RxNo, RefillNo) pair into opaque internal {@code prescription_reference_token}
+     * and {@code fill_reference_token} values inside {@code restricted.source_rx_reference}.
+     * Uses a per-Rx PostgreSQL advisory lock so concurrent events for the same prescription share one
+     * prescription token while each distinct refill cycle gets its own fill token. Leading-zero
+     * conflicts or patient mismatches on the same Rx are routed to {@code app.patient_identity_review}.
+     */
     @Transactional(propagation = Propagation.REQUIRED)
     public RxFillResolutionResult resolveFillReference(
             long tenantId,
@@ -177,6 +184,10 @@ public class V2SourceRxReferenceService {
         );
     }
 
+    /**
+     * Loads all existing source_rx_reference rows for the same pharmacy that match rxNo either
+     * verbatim or after stripping leading zeros (so leading-zero conflicts can be flagged for review).
+     */
     private List<StoredRxReference> loadCandidateRxReferences(
             long tenantId,
             long pharmacyId,
@@ -226,6 +237,7 @@ public class V2SourceRxReferenceService {
         );
     }
 
+    /** Maps a single JDBC row from restricted.source_rx_reference into a StoredRxReference record. */
     private static StoredRxReference mapStoredRxReference(java.sql.ResultSet rs) throws java.sql.SQLException {
         long patientIdRaw = rs.getLong("patient_id");
         Long patientId = rs.wasNull() ? null : patientIdRaw;
@@ -239,12 +251,14 @@ public class V2SourceRxReferenceService {
         );
     }
 
+    /** Generates a 128-bit cryptographically random opaque token (e.g., "rx_..." or "fill_..."). */
     private String generateToken(String prefix) {
         byte[] bytes = new byte[16];
         secureRandom.nextBytes(bytes);
         return prefix + HexFormat.of().formatHex(bytes);
     }
 
+    /** Returns true if every character in the non-empty string is an ASCII digit ('0'..'9'). */
     private static boolean isAllDigits(String value) {
         if (value.isEmpty()) {
             return false;
@@ -258,6 +272,7 @@ public class V2SourceRxReferenceService {
         return true;
     }
 
+    /** Strips leading zeros from an all-digit string while keeping at least one digit ("000" -> "0"). */
     private static String stripLeadingZeros(String digits) {
         int index = 0;
         while (index < digits.length() - 1 && digits.charAt(index) == '0') {

@@ -138,6 +138,12 @@ public class ProcessedWebhookMessageProcessor {
         this.objectMapper = objectMapper;
     }
 
+    /**
+     * End-to-end transactional handler for a single processed-webhook SQS message:
+     * resolves tenant integration config, sets PostgreSQL RLS context, loads the raw payload from
+     * {@code restricted.raw_payload_archive} (or archives it directly if absent), validates pharmacy
+     * scope, resolves internal patient and Rx/fill tokens, and writes V2 canonical rows.
+     */
     @Transactional(propagation = Propagation.REQUIRED)
     public ProcessingOutcome processSqsMessage(String sqsMessageId, String sqsMessageBody) {
         if (sqsMessageId == null || sqsMessageId.isBlank()) {
@@ -316,6 +322,7 @@ public class ProcessedWebhookMessageProcessor {
         );
     }
 
+    /** Sets PostgreSQL's transaction-local app.tenant_id so FORCE ROW LEVEL SECURITY scopes all queries. */
     private void setTransactionTenantContext(long tenantId) {
         jdbc.queryForObject(
                 "select set_config('app.tenant_id', ?, true)",
@@ -324,6 +331,7 @@ public class ProcessedWebhookMessageProcessor {
         );
     }
 
+    /** Loads the full raw JSON archived by the Processor Lambda in restricted.raw_payload_archive. */
     private ArchivedRawPayload findArchivedPayload(long tenantId, String messageId) {
         List<ArchivedRawPayload> rows = jdbc.query(
                 """
@@ -340,6 +348,10 @@ public class ProcessedWebhookMessageProcessor {
         return rows.isEmpty() ? null : rows.getFirst();
     }
 
+    /**
+     * Fallback archive path when consuming directly without a prior Processor Lambda archive.
+     * Idempotently inserts into restricted.raw_payload_archive under a per-hash advisory lock.
+     */
     private long archiveRawPayload(
             long tenantId,
             Long pharmacyId,
@@ -422,6 +434,11 @@ public class ProcessedWebhookMessageProcessor {
         return Objects.requireNonNull(existingId, "Failed to archive raw webhook payload");
     }
 
+    /**
+     * Resolves the target pharmacy from trusted integration config and verifies any supplied
+     * Pharmacy.NPINo, NABP/NCPDP, or PharmacyId against app.pharmacy. Rejects mismatches to review
+     * instead of silently attributing data to the wrong store.
+     */
     private PharmacyResolution resolveAndVerifyPharmacy(
             SourceIntegrationConfig config,
             ExtractedPharmacyIdentifiers supplied
@@ -518,6 +535,10 @@ public class ProcessedWebhookMessageProcessor {
         return new PharmacyResolution.Matched(matching.getFirst());
     }
 
+    /**
+     * Builds the PHI-free canonical envelope passed to {@link V2CanonicalWebhookWriter}.
+     * Keeps only safe operational fields, internal patient_id, and opaque Rx/fill tokens.
+     */
     private MinimizedWebhookEnvelope buildMinimizedEnvelope(
             String messageId,
             JsonNode metaNode,
@@ -605,6 +626,7 @@ public class ProcessedWebhookMessageProcessor {
         );
     }
 
+    /** Extracts meta.integrationKey (or legacy meta.source) to look up tenant integration config. */
     private String resolveIntegrationKey(JsonNode metaNode) {
         if (metaNode != null) {
             String integrationKey = cleanText(metaNode.get("integrationKey"));
@@ -619,6 +641,7 @@ public class ProcessedWebhookMessageProcessor {
         throw new IllegalArgumentException("Processed webhook message is missing meta.integrationKey or meta.source");
     }
 
+    /** Picks the stable archive lookup key: meta.messageId (from Processor), meta.requestId, or SQS ID. */
     private String resolveEffectiveMessageId(JsonNode metaNode, String sqsMessageId) {
         if (metaNode != null) {
             String metaMessageId = cleanText(metaNode.get("messageId"));
@@ -633,6 +656,7 @@ public class ProcessedWebhookMessageProcessor {
         return sqsMessageId.strip();
     }
 
+    /** Parses JSON while catching Jackson errors so raw payload text is never leaked into logs. */
     private JsonNode parseJsonSafely(String rawJson, String messageId) {
         if (rawJson == null || rawJson.isBlank()) {
             throw new IllegalArgumentException("Empty webhook JSON body");
@@ -645,6 +669,7 @@ public class ProcessedWebhookMessageProcessor {
         }
     }
 
+    /** Maps vendor-specific PrimeRx event names into normalized AnalyticalRx canonical event types. */
     private static String mapCanonicalEventType(String sourceEventType, Boolean pickedUpFlag, Instant datePickedUp) {
         return switch (sourceEventType) {
             case "PatientCreated" -> "patient_created";
@@ -669,6 +694,7 @@ public class ProcessedWebhookMessageProcessor {
         };
     }
 
+    /** Parses meta.receivedAt as an ISO-8601 Instant, falling back to Instant.now() if missing/invalid. */
     private static Instant extractReceivedAt(JsonNode metaNode) {
         if (metaNode != null && metaNode.hasNonNull("receivedAt")) {
             String raw = metaNode.get("receivedAt").asText().strip();
@@ -682,6 +708,7 @@ public class ProcessedWebhookMessageProcessor {
         return Instant.now();
     }
 
+    /** Resolves an IANA time zone ID, defaulting safely to UTC if blank or unrecognized. */
     private static ZoneId resolveZoneOrUtc(String timeZone) {
         if (timeZone == null || timeZone.isBlank()) {
             return ZoneOffset.UTC;
@@ -693,6 +720,7 @@ public class ProcessedWebhookMessageProcessor {
         }
     }
 
+    /** Parses ISO-8601, PrimeRx "MM/dd/yyyy hh:mm:ss a", or "MM/dd/yyyy" timestamps in the pharmacy zone. */
     private static Instant parsePrimeRxTimestamp(JsonNode node, ZoneId zone) {
         String text = cleanText(node);
         if (text == null) {
@@ -713,6 +741,7 @@ public class ProcessedWebhookMessageProcessor {
         }
     }
 
+    /** Combines DatePicked + TimePicked into an Instant when PickedUp is true, else returns null. */
     private static Instant parsePickupTimestamp(
             JsonNode datePickedNode,
             JsonNode timePickedNode,
@@ -742,6 +771,7 @@ public class ProcessedWebhookMessageProcessor {
         return fullTimestamp != null ? fullTimestamp : receivedAt;
     }
 
+    /** Parses 12-hour PrimeRx time strings with or without seconds ("01:15:00 PM" or "01:15 PM"). */
     private static LocalTime parseLocalTime(String text) {
         try {
             return LocalTime.parse(text.toUpperCase(Locale.ROOT), PRIMERX_TIME_SECONDS);
@@ -754,6 +784,7 @@ public class ProcessedWebhookMessageProcessor {
         }
     }
 
+    /** Interprets PrimeRx "Y"/"N" and JSON boolean strings into a nullable Boolean. */
     private static Boolean parseYesNoFlag(JsonNode node) {
         String text = cleanText(node);
         if (text == null) {
@@ -768,6 +799,7 @@ public class ProcessedWebhookMessageProcessor {
         return null;
     }
 
+    /** Parses an integer from either a JSON number or numeric string, returning null if invalid. */
     private static Integer parseInteger(JsonNode node) {
         if (node == null || node.isNull()) {
             return null;
@@ -786,6 +818,7 @@ public class ProcessedWebhookMessageProcessor {
         }
     }
 
+    /** Parses a BigDecimal from either a JSON number or numeric string, returning null if invalid. */
     private static BigDecimal parseDecimal(JsonNode node) {
         if (node == null || node.isNull()) {
             return null;
@@ -804,6 +837,10 @@ public class ProcessedWebhookMessageProcessor {
         }
     }
 
+    /**
+     * Extracts insurance and patient payment rows from payload.RxPayRecords (or synthesizes a cash
+     * payment observation when BillType indicates CASH and RxPayRecords is absent).
+     */
     private List<PaymentObservation> extractPayments(JsonNode payloadNode, MinimizedWebhookEnvelope envelope) {
         List<PaymentObservation> results = new ArrayList<>();
         JsonNode payRecords = payloadNode.get("RxPayRecords");
@@ -849,6 +886,7 @@ public class ProcessedWebhookMessageProcessor {
         return results;
     }
 
+    /** Returns the first non-blank text value among the given candidate JSON field names. */
     private static String firstCleanText(JsonNode node, String... fields) {
         for (String field : fields) {
             String val = cleanText(node.get(field));
@@ -859,6 +897,7 @@ public class ProcessedWebhookMessageProcessor {
         return null;
     }
 
+    /** Returns the first parseable decimal value among the given candidate JSON field names. */
     private static BigDecimal firstDecimal(JsonNode node, String... fields) {
         for (String field : fields) {
             BigDecimal val = parseDecimal(node.get(field));
@@ -869,6 +908,7 @@ public class ProcessedWebhookMessageProcessor {
         return null;
     }
 
+    /** Trims a scalar JSON value and returns null if missing or blank. */
     private static String cleanText(JsonNode node) {
         if (node == null || node.isNull() || !node.isValueNode()) {
             return null;
@@ -877,6 +917,7 @@ public class ProcessedWebhookMessageProcessor {
         return stripped.isEmpty() ? null : stripped;
     }
 
+    /** Computes a lowercase hex SHA-256 hash of raw UTF-8 payload bytes for archive deduplication. */
     private static String sha256Hex(byte[] bytes) {
         try {
             return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));

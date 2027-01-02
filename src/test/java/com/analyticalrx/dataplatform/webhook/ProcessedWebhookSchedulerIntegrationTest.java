@@ -179,6 +179,14 @@ class ProcessedWebhookSchedulerIntegrationTest {
         }
     }
 
+    /**
+     * Verifies the primary V2 processed-webhook SQS flow:
+     * 1. Polls a PHI-stripped SQS message, fetches the full raw payload from restricted.raw_payload_archive,
+     *    resolves patient_id + fill_reference_token, writes app.drug/payer/event_payment/pharmacy_event/prescription_fill,
+     *    and deletes the SQS message only after commit.
+     * 2. Re-delivering the exact same SQS message is idempotent (no duplicate DB rows).
+     * 3. A subsequent RxPickedUp for the same patient/Rx/Refill reuses the same patient_id and flips picked_up_flag = true.
+     */
     @Test
     void pollsProcessedQueueResolvesIdentityFromArchiveAndUpsertsPrescriptionFill() throws Exception {
         String billedMessageId = "msg-billed-001";
@@ -380,6 +388,10 @@ class ProcessedWebhookSchedulerIntegrationTest {
         });
     }
 
+    /**
+     * Verifies at-least-once delivery safety: when a message fails processing (e.g., unknown integrationKey),
+     * the transaction rolls back and the SQS message is NOT deleted so SQS can retry or route it to the DLQ.
+     */
     @Test
     void failedMessageIsNotDeletedFromSqsSoItCanRetry() {
         String badBody = """
@@ -408,6 +420,11 @@ class ProcessedWebhookSchedulerIntegrationTest {
         verify(mockSqs, never()).deleteMessage(any(DeleteMessageRequest.class));
     }
 
+    /**
+     * Verifies direct-intake resilience: if a raw webhook arrives without a pre-existing row in
+     * restricted.raw_payload_archive (e.g., if Processor Lambda is bypassed), data-platform archives
+     * it directly and resolves a root-level PatientCreated event without a Pharmacy object.
+     */
     @Test
     void directIntakeFallbackArchivesRawPayloadWhenProcessorArchiveIsAbsent() {
         String directPatientCreatedBody = """
@@ -456,6 +473,13 @@ class ProcessedWebhookSchedulerIntegrationTest {
         });
     }
 
+    /**
+     * Verifies real-world SQS event ordering and claim lifecycle transitions on app.prescription_fill:
+     * 1. Out-of-order RxBilled arriving AFTER RxPickedUp backfills net_total/insurance/copay amounts
+     *    without regressing picked_up_flag or latest_canonical_event_type.
+     * 2. A newer RxReversed sets reversed_flag = true.
+     * 3. A subsequent re-bill (newer RxBilled) clears reversed_flag = false and updates net payment amounts.
+     */
     @Test
     void outOfOrderBilledAfterPickupAndReversalRebillPreserveAccurateFillStateAndNetPayments() {
         // 1. Out-of-order: RxPickedUp (14:00) arrives BEFORE earlier RxBilled (09:30)

@@ -44,6 +44,10 @@ final class ProcessedWebhookScheduler {
         this.processor = processor;
     }
 
+    /**
+     * Polls up to {@code maxMessages} processed webhook messages from SQS and processes each
+     * message in its own isolated database transaction so one bad message never blocks the batch.
+     */
     @Scheduled(fixedDelayString = "${app.webhook-consumer.poll-delay:5s}", scheduler = "processedWebhookTaskScheduler")
     void poll() {
         List<Message> messages;
@@ -69,6 +73,11 @@ final class ProcessedWebhookScheduler {
         }
     }
 
+    /**
+     * Runs one SQS message through {@link ProcessedWebhookMessageProcessor} inside a transaction
+     * and deletes the message from SQS ONLY after the database commit succeeds. If processing fails,
+     * the message stays on the queue for SQS retry / DLQ handling without logging raw payload content.
+     */
     private void processSingleMessage(Message message) {
         String sqsMessageId = message.messageId();
         boolean committed;

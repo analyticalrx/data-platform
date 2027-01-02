@@ -48,6 +48,10 @@ public class PatientIdentifierKeyRing {
     private final Map<String, byte[]> encryptionKeysById;
     private final SecureRandom secureRandom = new SecureRandom();
 
+    /**
+     * Loads the active and previous HMAC lookup keys and optional AES-256-GCM encryption keys
+     * from Spring configuration, then verifies that lookup and encryption never share key material.
+     */
     public PatientIdentifierKeyRing(
             @Value("${app.patient-identity.lookup-key-id:hmac-v1}") String activeLookupKeyId,
             @Value("${app.patient-identity.lookup-secret:}") String activeLookupSecretBase64,
@@ -66,6 +70,10 @@ public class PatientIdentifierKeyRing {
         verifyLookupAndEncryptionKeySeparation();
     }
 
+    /**
+     * Convenience factory for tests and programmatic callers that already hold Base64-encoded
+     * lookup and encryption secrets in memory instead of Spring property strings.
+     */
     public static PatientIdentifierKeyRing fromBase64Secrets(
             String activeLookupKeyId,
             String activeLookupSecretBase64,
@@ -84,14 +92,21 @@ public class PatientIdentifierKeyRing {
         );
     }
 
+    /** Returns true when at least one active HMAC lookup key is loaded. */
     public boolean isLookupConfigured() {
         return !lookupKeysById.isEmpty();
     }
 
+    /** Returns true when at least one active AES-256-GCM encryption key is loaded. */
     public boolean isEncryptionConfigured() {
         return !encryptionKeysById.isEmpty();
     }
 
+    /**
+     * Computes a deterministic HMAC-SHA256 lookup token for an exact vendor patient ID
+     * (preserving leading zeros) using the currently active lookup key.
+     * Used when inserting new patient mappings so raw vendor IDs never sit in plaintext indexes.
+     */
     public KeyedLookupToken computeActiveExactLookupToken(
             long tenantId,
             String sourceSystem,
@@ -105,6 +120,11 @@ public class PatientIdentifierKeyRing {
         return new KeyedLookupToken(activeLookupKeyId, hmacSha256Hex(activeSecret, message), true);
     }
 
+    /**
+     * Computes exact-match lookup tokens across the active key and all previous rotated keys.
+     * Querying with all candidate tokens lets us find an existing patient after a key rotation
+     * without creating duplicates or re-encrypting the entire table during downtime.
+     */
     public List<KeyedLookupToken> computeCandidateExactLookupTokens(
             long tenantId,
             String sourceSystem,
@@ -122,6 +142,11 @@ public class PatientIdentifierKeyRing {
         return candidates;
     }
 
+    /**
+     * Computes an active-key HMAC token over the leading-zero-stripped numeric form of an ID
+     * (e.g., "00123" -> "123"). Used only to detect potential leading-zero conflicts for manual
+     * review — never to auto-merge two patients.
+     */
     public KeyedLookupToken computeActiveNumericEquivalenceToken(
             long tenantId,
             String sourceSystem,
@@ -136,6 +161,10 @@ public class PatientIdentifierKeyRing {
         return new KeyedLookupToken(activeLookupKeyId, hmacSha256Hex(activeSecret, message), true);
     }
 
+    /**
+     * Computes leading-zero-stripped numeric equivalence tokens across all active and previous
+     * lookup keys so leading-zero conflicts are still caught across key rotations.
+     */
     public List<String> computeCandidateNumericEquivalenceTokens(
             long tenantId,
             String sourceSystem,
@@ -153,6 +182,11 @@ public class PatientIdentifierKeyRing {
         return tokens;
     }
 
+    /**
+     * Encrypts the raw vendor patient ID with AES-256-GCM using a fresh 12-byte random IV and
+     * binds the ciphertext to tenant/source/scope/type via GCM Associated Authenticated Data (AAD).
+     * Packed byte layout: [1-byte version][12-byte IV][ciphertext + 16-byte GCM auth tag].
+     */
     public EncryptedIdentifier encryptOriginalIdentifier(
             long tenantId,
             String sourceSystem,
@@ -185,6 +219,11 @@ public class PatientIdentifierKeyRing {
         }
     }
 
+    /**
+     * Decrypts a previously packed AES-256-GCM identifier using the recorded key ID and verifies
+     * that the caller's tenant/source/scope/type matches the AAD bound at encryption time.
+     * Fails closed if the ciphertext was tampered with or moved across tenants/scopes.
+     */
     public String decryptOriginalIdentifier(
             String encryptionKeyId,
             byte[] packedCiphertext,
@@ -219,12 +258,17 @@ public class PatientIdentifierKeyRing {
         }
     }
 
+    /** Fails fast if a lookup token is requested when no HMAC lookup key was configured. */
     private void requireLookupConfigured() {
         if (lookupKeysById.isEmpty()) {
             throw new IllegalStateException("Patient identity lookup key is not configured");
         }
     }
 
+    /**
+     * Enforces cryptographic separation between lookup (HMAC) keys and retrieval (AES-GCM) keys:
+     * neither their key IDs nor their raw secret bytes may overlap.
+     */
     private void verifyLookupAndEncryptionKeySeparation() {
         if (lookupKeysById.isEmpty() || encryptionKeysById.isEmpty()) {
             return;
@@ -243,6 +287,11 @@ public class PatientIdentifierKeyRing {
         }
     }
 
+    /**
+     * Serializes the tenant, source system, issuing scope, identifier type, token kind, and value
+     * into a length-prefixed canonical string so field boundaries can never collide
+     * (e.g., scope="a|b" vs type="c") and tokens are strictly scoped to one tenant.
+     */
     private static byte[] buildCanonicalMessage(
             long tenantId,
             String sourceSystem,
@@ -265,6 +314,10 @@ public class PatientIdentifierKeyRing {
         return encoded.toString().getBytes(StandardCharsets.UTF_8);
     }
 
+    /**
+     * Builds the GCM Associated Authenticated Data (AAD) that binds encrypted vendor IDs
+     * to their exact tenant, source system, issuing scope, and identifier type.
+     */
     private static byte[] buildAssociatedData(
             long tenantId,
             String sourceSystem,
@@ -274,11 +327,13 @@ public class PatientIdentifierKeyRing {
         return buildCanonicalMessage(tenantId, sourceSystem, issuingScope, identifierType, "AAD", "");
     }
 
+    /** Appends a single UTF-8 byte-length-prefixed field to prevent delimiter injection. */
     private static void appendLengthPrefixedField(StringBuilder target, String label, String value) {
         byte[] utf8 = value.getBytes(StandardCharsets.UTF_8);
         target.append('|').append(label).append('=').append(utf8.length).append(':').append(value);
     }
 
+    /** Computes an HmacSHA256 digest over the canonical message and returns lowercase hex. */
     private static String hmacSha256Hex(byte[] secret, byte[] message) {
         try {
             Mac mac = Mac.getInstance(HMAC_ALGORITHM);
@@ -289,6 +344,10 @@ public class PatientIdentifierKeyRing {
         }
     }
 
+    /**
+     * Parses an active key plus optional comma-separated "keyId:base64Secret" rotated keys into
+     * an immutable map, rejecting duplicate IDs or undersized key material.
+     */
     private static Map<String, byte[]> parseKeyRing(
             String activeKeyId,
             String activeSecretBase64,
@@ -334,6 +393,7 @@ public class PatientIdentifierKeyRing {
         return Map.copyOf(keys);
     }
 
+    /** Decodes a Base64 secret and enforces minimum 256-bit (32-byte) key strength. */
     private static byte[] decodeKeyMaterial(String base64, String label, boolean requireExact256Bit) {
         byte[] decoded;
         try {
@@ -350,6 +410,7 @@ public class PatientIdentifierKeyRing {
         return decoded;
     }
 
+    /** Trims a key ID and rejects blank values. */
     private static String normalizeKeyId(String keyId, String label) {
         if (keyId == null || keyId.isBlank()) {
             throw new IllegalArgumentException(label + " must not be blank");
@@ -357,6 +418,7 @@ public class PatientIdentifierKeyRing {
         return keyId.strip();
     }
 
+    /** Formats a map of previous keys into the comma-separated "keyId:secret" property syntax. */
     private static String encodeKeySpec(Map<String, String> keys) {
         if (keys == null || keys.isEmpty()) {
             return "";

@@ -246,6 +246,12 @@ class V2DashboardApiIntegrationTest {
         }
     }
 
+    /**
+     * End-to-end integration test of V2 Dashboard APIs against an isolated PostgreSQL instance:
+     * ingests billed/picked-up/cash webhooks as arx_ingestion_rw, then queries Owner, Finance,
+     * Pharmacist, and Top Drugs dashboards strictly as arx_api_rw, verifying KPI totals, RBAC denial,
+     * and strict multi-tenant RLS isolation (Tenant 2 sees zero rows).
+     */
     @Test
     void ownerFinancePharmacistAndTopDrugsDashboardsComputeV2KpisUnderApiRlsRole() {
         LocalDate day = LocalDate.of(2027, 1, 1);

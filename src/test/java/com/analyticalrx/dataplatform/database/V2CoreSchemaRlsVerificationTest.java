@@ -120,6 +120,11 @@ class V2CoreSchemaRlsVerificationTest {
         }
     }
 
+    /**
+     * Proves PostgreSQL FORCE ROW LEVEL SECURITY fails closed:
+     * - Unset app.tenant_id returns 0 rows on SELECT and rejects INSERT.
+     * - Setting app.tenant_id = Tenant 1 exposes only Tenant 1's rows and blocks cross-tenant writes.
+     */
     @Test
     void rlsFailsClosedWhenTenantContextIsUnsetAndIsolatesTenantsStrictly() {
         // Without SET LOCAL app.tenant_id, SELECT returns 0 rows and INSERT fails with RLS violation.
@@ -150,6 +155,11 @@ class V2CoreSchemaRlsVerificationTest {
         }));
     }
 
+    /**
+     * Proves database role separation:
+     * - arx_api_rw (REST API role) has ZERO access to restricted.* PHI tables or control_plane.app_user.
+     * - arx_ingestion_rw (background worker role) has ZERO access to auth tables (app_user, user_role).
+     */
     @Test
     void leastPrivilegeRolesBlockApiFromRestrictedSchemaAndIngestionFromAuthTables() {
         // Dashboard API role cannot access restricted schema or control_plane.app_user.
@@ -175,6 +185,10 @@ class V2CoreSchemaRlsVerificationTest {
                 ingestionJdbc.queryForObject("select count(*) from control_plane.user_role", Long.class)));
     }
 
+    /**
+     * Proves HIPAA raw-archive retention purges work safely: deleting restricted.raw_payload_archive
+     * succeeds via ON DELETE SET NULL without breaking app.pharmacy_event or app.ingestion_event.
+     */
     @Test
     void retentionPurgeDeletesRawArchiveCleanlyAndNullsChildArchivePointers() {
         ingestionTx.executeWithoutResult(status -> {
@@ -197,6 +211,10 @@ class V2CoreSchemaRlsVerificationTest {
         });
     }
 
+    /**
+     * Proves V2 schema integrity rules: multiple pharmacies with NULL source_pharmacy_id can coexist,
+     * control_plane.source_integration_config enforces a real FK to app.pharmacy, and updated_at triggers fire.
+     */
     @Test
     void fixedConstraintsAllowNullSourcePharmacyIdsAndEnforceRealCrossSchemaForeignKeys() {
         // Two pharmacies with NULL source_pharmacy_id can coexist in the same tenant.

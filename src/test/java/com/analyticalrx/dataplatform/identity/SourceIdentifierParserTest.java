@@ -16,6 +16,10 @@ class SourceIdentifierParserTest {
 
     private final ObjectMapper mapper = new ObjectMapper();
 
+    /**
+     * Verifies prescription webhook parsing: accepts numeric RxNo/RefillNo and string Patient.PatientNo,
+     * preserves exact leading zeros ("00123") alongside canonical digits ("123"), and extracts NPI/NABP.
+     */
     @Test
     void acceptsDocumentedIntegerAndStringFormsAndPreservesLeadingZeros() throws Exception {
         var guideRxWebhook = mapper.readTree("""
@@ -54,6 +58,10 @@ class SourceIdentifierParserTest {
         assertNull(pharmacy.sourcePharmacyId());
     }
 
+    /**
+     * Verifies PatientCreated/PatientInfoUpdated parsing where PrimeRx sends numeric PatientNo
+     * at the JSON root and omits the Pharmacy object completely.
+     */
     @Test
     void extractsRootNumericPatientNoFromPatientEventsWithoutPharmacy() throws Exception {
         var patientCreated = mapper.readTree("""
@@ -77,6 +85,10 @@ class SourceIdentifierParserTest {
         assertFalse(pharmacy.hasAnyIdentifier());
     }
 
+    /**
+     * Verifies that ERxReceived payloads (which omit root "Event" in the PrimeRx guide)
+     * are detected via the presence of "ERxDetails" even when meta.eventType is "UNKNOWN".
+     */
     @Test
     void detectsGuideErxReceivedWhenRootEventFieldIsOmitted() throws Exception {
         var erxPayload = mapper.readTree("""
@@ -93,6 +105,10 @@ class SourceIdentifierParserTest {
         assertEquals("ERxReceived", SourceIdentifierParser.extractWebhookEventType(metaWithUnknown, erxPayload));
     }
 
+    /**
+     * Verifies that blank cells return Missing while malformed values (decimals, booleans,
+     * negative numbers, and ASCII control characters) return InvalidFormat for review routing.
+     */
     @Test
     void rejectsDecimalsBooleansNegativesAndBlankIdentifiers() throws Exception {
         assertInstanceOf(ParsedIdentifier.Missing.class, SourceIdentifierParser.fromReportCell("   "));

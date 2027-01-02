@@ -20,6 +20,10 @@ class PatientIdentifierKeyRingTest {
         return Base64.getEncoder().encodeToString(bytes);
     }
 
+    /**
+     * Verifies that lookup (HMAC) keys and retrieval (AES-256-GCM) keys can never share
+     * either the same raw secret bytes or the same key ID.
+     */
     @Test
     void enforcesSeparateLookupAndEncryptionKeys() {
         String sharedSecret = randomBase64Key();
@@ -35,6 +39,13 @@ class PatientIdentifierKeyRingTest {
         ));
     }
 
+    /**
+     * Verifies four core cryptographic guarantees:
+     * 1. Leading zeros ("123" vs "00123"), tenants, and issuing scopes always produce distinct tokens.
+     * 2. After rotating to a new HMAC key (hmac-v2), candidate lookups still match rows written under hmac-v1.
+     * 3. Ciphertext encrypted under enc-v1 still decrypts cleanly after rotating to enc-v2.
+     * 4. Decrypting ciphertext under a different tenant's AAD fails closed (prevents cross-tenant tampering).
+     */
     @Test
     void keepsLeadingZeroAndScopeDifferencesDistinctWhileSupportingKeyRotationAndAadEncryption() {
         String hmacV1 = randomBase64Key();

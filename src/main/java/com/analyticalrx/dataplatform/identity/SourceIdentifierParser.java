@@ -47,6 +47,10 @@ public final class SourceIdentifierParser {
         }
     }
 
+    /**
+     * Parses a JSON identifier node (integer or string) into a Present, Missing, or InvalidFormat
+     * outcome without stripping leading zeros. Rejects negative integers and non-scalar JSON types.
+     */
     public static ParsedIdentifier fromJsonNode(JsonNode node) {
         if (node == null || node.isNull() || node.isMissingNode()) {
             return new ParsedIdentifier.Missing();
@@ -68,6 +72,10 @@ public final class SourceIdentifierParser {
         return new ParsedIdentifier.InvalidFormat("unsupported_json_type_" + node.getNodeType().name().toLowerCase());
     }
 
+    /**
+     * Parses a text cell from a PrimeRx report export (such as PATIENTNO, RXNO, or NREFILL).
+     * Trims surrounding whitespace while preserving leading zeros and rejecting control characters.
+     */
     public static ParsedIdentifier fromReportCell(String rawCell) {
         if (rawCell == null) {
             return new ParsedIdentifier.Missing();
@@ -81,6 +89,11 @@ public final class SourceIdentifierParser {
         return validateAndBuildPresent(trimmed);
     }
 
+    /**
+     * Extracts the vendor patient number from a PrimeRx webhook payload.
+     * PatientCreated / PatientInfoUpdated place PatientNo at the root, whereas prescription
+     * webhooks place it under Patient.PatientNo.
+     */
     public static ParsedIdentifier extractWebhookPatientNumber(JsonNode payload, String resolvedEventType) {
         if (payload == null || !payload.isObject()) {
             return new ParsedIdentifier.Missing();
@@ -106,6 +119,11 @@ public final class SourceIdentifierParser {
         return new ParsedIdentifier.Missing();
     }
 
+    /**
+     * Resolves the PrimeRx event type from payload.Event, falling back to ERxReceived when
+     * payload.ERxDetails is present (PrimeRx omits root Event on ERx payloads), and finally
+     * to meta.eventType when not "UNKNOWN".
+     */
     public static String extractWebhookEventType(JsonNode envelopeMeta, JsonNode payload) {
         if (payload != null && payload.isObject()) {
             String payloadEvent = cleanOptionalText(payload.get("Event"));
@@ -128,6 +146,10 @@ public final class SourceIdentifierParser {
         return null;
     }
 
+    /**
+     * Extracts pharmacy identifiers (NPINo/NPI, NABP/NCPDP, PharmacyId) from payload.Pharmacy
+     * so ingestion can validate them against trusted integration configuration.
+     */
     public static ExtractedPharmacyIdentifiers extractWebhookPharmacy(JsonNode payload) {
         if (payload == null || !payload.isObject()) {
             return new ExtractedPharmacyIdentifiers(false, null, null, null);
@@ -147,6 +169,10 @@ public final class SourceIdentifierParser {
         return new ExtractedPharmacyIdentifiers(true, npi, nabp, pharmacyId);
     }
 
+    /**
+     * Validates length and rejects ASCII control characters, then builds a Present identifier
+     * carrying both the exact text and (when all-digits) its leading-zero-stripped form.
+     */
     private static ParsedIdentifier validateAndBuildPresent(String exactText) {
         if (exactText.length() > MAX_IDENTIFIER_LENGTH) {
             return new ParsedIdentifier.InvalidFormat("exceeds_max_length");
@@ -167,6 +193,10 @@ public final class SourceIdentifierParser {
         return new ParsedIdentifier.Present(exactText, canonicalDigits);
     }
 
+    /**
+     * Removes leading zeros from an all-digit string while preserving a single "0" for all-zero values
+     * (e.g., "00123" -> "123", "000" -> "0"). Used only for conflict detection, never as the primary key.
+     */
     public static String stripLeadingZeros(String digits) {
         int index = 0;
         while (index < digits.length() - 1 && digits.charAt(index) == '0') {
@@ -175,6 +205,7 @@ public final class SourceIdentifierParser {
         return digits.substring(index);
     }
 
+    /** Returns the first non-blank scalar text value among the given candidate JSON field names. */
     private static String firstPresentText(JsonNode parent, String... fieldNames) {
         for (String fieldName : fieldNames) {
             String value = cleanOptionalText(parent.get(fieldName));
@@ -185,6 +216,7 @@ public final class SourceIdentifierParser {
         return null;
     }
 
+    /** Extracts a trimmed string from a scalar JSON node, returning null if missing or blank. */
     private static String cleanOptionalText(JsonNode node) {
         if (node == null || node.isNull() || !node.isValueNode()) {
             return null;

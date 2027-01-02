@@ -125,6 +125,11 @@ public class RefillsDueWorkflow implements ReportUploadWorkflow {
         return "REFILLS_DUE";
     }
 
+    /**
+     * Parses a PrimeRx {@code REFILLS_DUE} tab-delimited export, resolves each row's patient
+     * identity and (when refill cycle mapping is confirmed) verified fill token through the shared
+     * V2 RLS identity services, and persists staged rows in the scheduler's transaction.
+     */
     @Override
     @Transactional(propagation = Propagation.MANDATORY)
     public ReportUploadResult process(UploadReceipt receipt, InputStream report) throws IOException {
@@ -275,6 +280,7 @@ public class RefillsDueWorkflow implements ReportUploadWorkflow {
         return new ReportUploadResult.Processed(parsedReport.rows().size());
     }
 
+    /** Legacy fallback path used by unit tests when identity resolution services are not wired. */
     private ReportUploadResult insertLegacyStagingRows(
             String schema,
             UploadReceipt receipt,
@@ -298,6 +304,7 @@ public class RefillsDueWorkflow implements ReportUploadWorkflow {
         return new ReportUploadResult.Processed(rows.size());
     }
 
+    /** Looks up the active pharmacy row in app.pharmacy (V2) or tenant schema (legacy). */
     private PharmacyRecord loadActivePharmacy(String schema, long tenantId, String pharmacyKey) {
         String sql = """
                 select id, source_pharmacy_id
@@ -313,6 +320,7 @@ public class RefillsDueWorkflow implements ReportUploadWorkflow {
         return matches.isEmpty() ? null : matches.getFirst();
     }
 
+    /** Validates required TSV headers and parses every row from the S3 stream without closing the stream. */
     private static ParsedReport readRows(InputStream report) throws IOException {
         // The scheduler owns the S3 stream. The reader only closes its parsing wrappers.
         InputStream input = BOMInputStream.builder()

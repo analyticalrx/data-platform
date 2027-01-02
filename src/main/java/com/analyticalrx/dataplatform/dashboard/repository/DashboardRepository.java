@@ -57,6 +57,10 @@ public class DashboardRepository {
         this(jdbc, TenantRlsContext.legacyOnly(schemaResolver));
     }
 
+    /**
+     * Aggregates raw webhook event counts (total, billed, rejected, reversed, partial quality)
+     * per pharmacy from {@code app.pharmacy_event} under V2 tenant RLS.
+     */
     public Map<String, StoreActivity> activityByStore(PlatformUserDetails user, List<String> pharmacyKeys,
                                                       LocalDate startDate, LocalDate endDate) {
         String schema = tenantRls.canonicalSchema(user.tenantId());
@@ -85,6 +89,10 @@ public class DashboardRepository {
                         .stream().collect(Collectors.toMap(StoreActivity::pharmacyKey, Function.identity())));
     }
 
+    /**
+     * Aggregates per-pharmacy prescription KPIs (total Rxs, picked-up vs. not-picked-up, unique
+     * internal patient count, and non-reversed gross revenue) from {@code app.prescription_fill}.
+     */
     public Map<String, StoreFillSummary> fillSummaryByStore(PlatformUserDetails user, List<String> pharmacyKeys,
                                                             LocalDate startDate, LocalDate endDate) {
         if (!tenantRls.isV2Enabled()) {
@@ -120,6 +128,10 @@ public class DashboardRepository {
                         .stream().collect(Collectors.toMap(StoreFillSummary::pharmacyKey, Function.identity())));
     }
 
+    /**
+     * Aggregates insurance paid and patient copay totals per pharmacy from {@code app.event_payment}
+     * joined to {@code app.pharmacy_event} for the requested business-date range.
+     */
     public Map<String, StorePaymentSummary> paymentSummaryByStore(PlatformUserDetails user, List<String> pharmacyKeys,
                                                                   LocalDate startDate, LocalDate endDate) {
         if (!tenantRls.isV2Enabled()) {
@@ -146,6 +158,7 @@ public class DashboardRepository {
                         .stream().collect(Collectors.toMap(StorePaymentSummary::pharmacyKey, Function.identity())));
     }
 
+    /** Counts OPEN rows in {@code app.patient_identity_review} per pharmacy for operator visibility. */
     public Map<String, Long> openIdentityReviewCountsByStore(PlatformUserDetails user, List<String> pharmacyKeys) {
         if (!tenantRls.isV2Enabled()) {
             return Map.of();
@@ -166,6 +179,7 @@ public class DashboardRepository {
                         .stream().collect(Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue)));
     }
 
+    /** Returns the highest-volume drugs (by fill count, then revenue) from {@code app.prescription_fill} + {@code app.drug}. */
     public List<TopDrugSummary> topDrugs(PlatformUserDetails user, List<String> pharmacyKeys,
                                          LocalDate startDate, LocalDate endDate, int limit) {
         if (!tenantRls.isV2Enabled() || pharmacyKeys.isEmpty()) {
@@ -202,6 +216,7 @@ public class DashboardRepository {
                         rs.getBigDecimal("total_revenue"))));
     }
 
+    /** Returns the top insurance payers / payment types ranked by paid amount from {@code app.event_payment} + {@code app.payer}. */
     public List<PayerSummary> topPayers(PlatformUserDetails user, List<String> pharmacyKeys,
                                         LocalDate startDate, LocalDate endDate, int limit) {
         if (!tenantRls.isV2Enabled() || pharmacyKeys.isEmpty()) {
@@ -239,6 +254,7 @@ public class DashboardRepository {
                         rs.getBigDecimal("copay_amount"))));
     }
 
+    /** Returns daily pharmacy_event volume points ordered chronologically for trend charts. */
     public List<TrendPoint> eventTrend(PlatformUserDetails user, List<String> pharmacyKeys,
                                        LocalDate startDate, LocalDate endDate) {
         String schema = tenantRls.canonicalSchema(user.tenantId());
@@ -257,6 +273,7 @@ public class DashboardRepository {
                                 rs.getLong("event_count"))));
     }
 
+    /** Counts open and overdue operational tasks per pharmacy from the tenant's task table. */
     public Map<String, TaskCounts> taskCountsByStore(PlatformUserDetails user, List<String> pharmacyKeys) {
         String schema = tenantRls.stagingSchema(user.tenantId());
         String sql = """

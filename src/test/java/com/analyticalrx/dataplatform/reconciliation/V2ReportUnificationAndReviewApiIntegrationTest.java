@@ -231,6 +231,12 @@ class V2ReportUnificationAndReviewApiIntegrationTest {
         }
     }
 
+    /**
+     * End-to-end integration test proving unified V2 identity and review workflows:
+     * 1. A PrimeRx RxBilled webhook and a Refills Due TSV report for PatientNo "004501" join to the exact same V2 patient_id and fill token.
+     * 2. A confirmed RxPickedUp webhook removes only that matched fill from the Refills Due dashboard snapshot.
+     * 3. A leading-zero conflict ("4501" vs "004501") routes to app.patient_identity_review and is listed/resolved via PatientIdentityReviewService under arx_api_rw + RLS.
+     */
     @Test
     void webhookAndReportJoinToSameV2PatientAndFillAndReviewApiResolvesLeadingZeroConflict() {
         // 1. Webhook RxBilled arrives first for PatientNo "004501", RxNo 910001, RefillNo 2

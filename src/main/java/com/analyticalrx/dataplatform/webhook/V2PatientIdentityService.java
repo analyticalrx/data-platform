@@ -48,6 +48,11 @@ public class V2PatientIdentityService {
         this.keyRing = keyRing;
     }
 
+    /**
+     * Resolves a parsed vendor PatientNo into a stable internal {@code app.patient.id}.
+     * Missing, malformed, or unscoped identifiers are routed to {@code app.patient_identity_review}
+     * instead of failing the ingestion pipeline or guessing a match.
+     */
     @Transactional(propagation = Propagation.REQUIRED)
     public PatientResolutionResult resolvePatientNumber(
             long tenantId,
@@ -87,6 +92,10 @@ public class V2PatientIdentityService {
         };
     }
 
+    /**
+     * Idempotently inserts or updates an OPEN review row in {@code app.patient_identity_review}
+     * for operator triage. Stores only safe tokens and internal IDs — never raw vendor PatientNo.
+     */
     @Transactional(propagation = Propagation.REQUIRED)
     public long recordReview(
             long tenantId,
@@ -136,6 +145,15 @@ public class V2PatientIdentityService {
         return Objects.requireNonNull(id, "Failed to persist app.patient_identity_review");
     }
 
+    /**
+     * Executes the core transactional identity resolution algorithm under a PostgreSQL transaction
+     * advisory lock so concurrent webhooks and reports for the same patient cannot create duplicates:
+     * 1. Look up exact HMAC tokens (active + rotated keys).
+     * 2. If matched on an old key, transparently upgrade the stored token to the active key.
+     * 3. If no exact match exists, check leading-zero-stripped numeric equivalence tokens; if another
+     *    patient matches numerically (e.g., "00123" vs "123"), route to review instead of auto-merging.
+     * 4. Otherwise create a new {@code app.patient} and {@code restricted.patient_source_reference}.
+     */
     private PatientResolutionResult resolvePresentIdentifier(
             long tenantId,
             String sourceSystem,
@@ -259,6 +277,7 @@ public class V2PatientIdentityService {
                 resolvedPatientId, resolvedReferenceId, ResolutionOutcome.CREATED);
     }
 
+    /** Queries restricted.patient_source_reference by all candidate exact HMAC tokens (active + rotated). */
     private List<StoredSourceReference> findByExactTokens(
             long tenantId,
             String sourceSystem,
@@ -293,6 +312,7 @@ public class V2PatientIdentityService {
         );
     }
 
+    /** Queries restricted.patient_source_reference by leading-zero-stripped HMAC tokens to detect conflicts. */
     private List<StoredSourceReference> findByNumericTokens(
             long tenantId,
             String sourceSystem,
@@ -327,6 +347,10 @@ public class V2PatientIdentityService {
         );
     }
 
+    /**
+     * Refreshes last_seen_at on a matched source reference, backfills optional encrypted ID if enabled,
+     * and promotes the lookup token to the active key when the match came from a previous rotated key.
+     */
     private void updateMatchedReference(
             long tenantId,
             long referenceId,
@@ -374,6 +398,7 @@ public class V2PatientIdentityService {
         }
     }
 
+    /** Records an idempotent audit row in restricted.patient_source_provenance linking this source event/upload. */
     private void recordProvenance(
             long tenantId,
             long patientId,
@@ -402,6 +427,7 @@ public class V2PatientIdentityService {
         );
     }
 
+    /** Trims and lowercases the source system identifier (e.g., "PrimeRx" -> "primerx"). */
     private static String normalizeSourceSystem(String sourceSystem) {
         if (sourceSystem == null || sourceSystem.isBlank()) {
             throw new IllegalArgumentException("sourceSystem is required");
